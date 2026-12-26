@@ -1,5 +1,5 @@
 /* Service worker: offline support via runtime caching. */
-const CACHE = 'oma-v1';
+const CACHE = 'oma-v2';
 // Resolve the app root relative to this worker's URL (works under any GitHub Pages subpath).
 const APP_ROOT = new URL('./', self.location.href);
 

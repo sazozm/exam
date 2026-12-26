@@ -380,6 +380,11 @@ code {
   #view { padding-bottom: calc(80px + env(safe-area-inset-bottom)); }
 }
 
+/* Explicitly hide the edge bar on desktop/tablet-wide so it can never reappear. */
+@media (min-width: 641px) {
+  .edge-bar { display: none !important; }
+}
+
 /* Sticky question nav */
 .sticky-qnav {
   position: sticky; top: 0; z-index: 40;
