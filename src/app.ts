@@ -1604,10 +1604,10 @@ function sourcesPage() {
   });
   grid.appendChild(frag2);
 
-  // PDF viewer modal
-  let modal = qs<HTMLDivElement>(appRoot, '#pdf-modal');
-  if (!modal) {
-    modal = html(`
+  // PDF viewer modal (create once; non-throwing lookup so first render is safe)
+  const modal = appRoot.querySelector<HTMLDivElement>('#pdf-modal')
+    ?? (() => {
+      const m = html<HTMLDivElement>(`
       <div class="pdf-modal" id="pdf-modal" hidden>
         <div class="pdf-modal-backdrop" data-close-pdf></div>
         <div class="pdf-modal-inner" role="dialog" aria-modal="true" aria-label="Просмотр PDF">
@@ -1622,8 +1622,9 @@ function sourcesPage() {
         </div>
       </div>
     `);
-    appRoot.appendChild(modal);
-  }
+      appRoot.appendChild(m);
+      return m;
+    })();
 
   const frame = qs<HTMLIFrameElement>(modal, '#pdf-frame');
   const titleEl = qs<HTMLSpanElement>(modal, '#pdf-modal-title');
