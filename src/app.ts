@@ -1487,10 +1487,12 @@ function glossaryPage() {
       const item = html(`
         <article class="glossary-item">
           <span class="glossary-num">№${e.num}</span>
-          <h3 class="glossary-term">${esc(e.term)}</h3>
-          <p class="glossary-def">${esc(e.definition)}</p>
-          <div class="glossary-links">
-            ${e.questionIds.slice(0, 3).map(id => `<a class="btn btn-ghost" data-go="/question/${id}">№${id}</a>`).join('')}
+          <div class="glossary-body">
+            <h3 class="glossary-term">${esc(e.term)}</h3>
+            <p class="glossary-def">${esc(e.definition)}</p>
+            <div class="glossary-links">
+              ${e.questionIds.slice(0, 3).map(id => `<a class="btn btn-ghost" data-go="/question/${id}">№${id}</a>`).join('')}
+            </div>
           </div>
         </article>
       `);

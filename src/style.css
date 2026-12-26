@@ -532,9 +532,16 @@ body.compact .hero { padding: 28px 24px 22px; }
 
 /* Glossary */
 .glossary-list { display: grid; gap: 10px; max-width: 900px; margin: 0 auto; }
-.glossary-item { position: relative; background: var(--surface); border: 1px solid var(--border-soft); border-radius: var(--radius); padding: 16px 18px 16px 60px; box-shadow: var(--shadow); transition: border-color .18s, box-shadow .18s; }
+/* Number sits in its own grid column with a real gap, so it never overlaps the term.
+   The column sizes to the widest number on the row; 16px is the guaranteed gutter. */
+.glossary-item {
+  display: grid; grid-template-columns: auto 1fr; column-gap: 16px; align-items: start;
+  background: var(--surface); border: 1px solid var(--border-soft); border-radius: var(--radius);
+  padding: 16px 18px; box-shadow: var(--shadow); transition: border-color .18s, box-shadow .18s;
+}
 .glossary-item:hover { border-color: color-mix(in srgb, var(--violet) 40%, var(--border)); box-shadow: var(--glow-violet); }
-.glossary-num { position: absolute; left: 18px; top: 16px; font-weight: 800; font-size: 1.1rem; color: var(--violet); font-variant-numeric: tabular-nums; }
+.glossary-num { font-weight: 800; font-size: 1.1rem; color: var(--violet); font-variant-numeric: tabular-nums; padding-top: 2px; }
+.glossary-body { min-width: 0; }
 .glossary-term { font-size: 1.05rem; margin: 0 0 4px; color: var(--ink); }
 .glossary-def { margin: 0 0 10px; color: var(--muted); }
 .glossary-links { display: flex; gap: 8px; flex-wrap: wrap; }
