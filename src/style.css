@@ -357,10 +357,10 @@ code {
 @keyframes toast-in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
 @media (prefers-reduced-motion: reduce) { .toast { animation: none; } }
 
-/* Fixed edge action bar */
+/* Fixed edge action bar — phone only (hidden on desktop where it's not needed). */
 .edge-bar {
   position: fixed; left: 16px; bottom: 16px; z-index: 60;
-  display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+  display: none; align-items: center; gap: 14px; flex-wrap: wrap;
   max-width: calc(100vw - 32px);
   padding: 10px 14px; border-radius: 12px;
   background: color-mix(in srgb, var(--surface-2) 92%, transparent);
@@ -374,8 +374,10 @@ code {
 .edge-reset { padding: 7px 12px; font-size: 0.82rem; }
 
 @media (max-width: 640px) {
-  .edge-bar { left: 8px; right: 8px; bottom: 8px; max-width: none; }
+  .edge-bar { display: flex; left: 8px; right: 8px; bottom: 8px; max-width: none; }
   .edge-actions { max-width: none; }
+  /* Reserve space at the bottom so the fixed bar doesn't cover the last content. */
+  #view { padding-bottom: calc(80px + env(safe-area-inset-bottom)); }
 }
 
 /* Sticky question nav */
