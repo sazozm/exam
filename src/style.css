@@ -602,6 +602,17 @@ body.compact .hero { padding: 28px 24px 22px; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
+  /* Reduced motion for the drawer: no spatial move/scale — keep it reachable
+     with a quick opacity crossfade instead of a discontinuous flip. */
+  .nav, .site-header.nav-open .nav, .nav-backdrop, .nav-backdrop.on {
+    transition: opacity 150ms linear !important;
+    transform: none !important;
+  }
+}
+
+/* The hamburger toggle is mobile-only; never render it on wide screens. */
+@media (min-width: 721px) {
+  .nav-toggle { display: none !important; }
 }
 
 /* Responsive */
