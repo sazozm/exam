@@ -363,7 +363,7 @@ function buildShell() {
         </div>
       </div>
     </header>
-    <div class="nav-backdrop" id="nav-backdrop" hidden></div>
+    <div class="nav-backdrop" id="nav-backdrop"></div>
     <div class="edge-bar" id="edge-bar" role="complementary" aria-label="Последние действия и сброс">
       <div class="edge-actions">
         <span class="edge-label">Последние действия:</span>
@@ -388,7 +388,7 @@ function buildShell() {
     header.classList.toggle('nav-open', open);
     navToggle.setAttribute('aria-expanded', String(open));
     navToggle.innerHTML = icon(open ? 'close' : 'menu', 20);
-    backdrop.hidden = !open;
+    backdrop.classList.toggle('on', open);
   }
   navToggle.addEventListener('click', () => setNavOpen(!header.classList.contains('nav-open')));
   backdrop.addEventListener('click', () => setNavOpen(false));
@@ -1583,7 +1583,7 @@ function reviewPage() {
       return;
     }
     const byId = new Map(QUESTIONS.map(q => [q.id, q]));
-    const rows = ids.slice(0, 50).map(id => {
+    const rows = ids.map(id => {
       const q = byId.get(id);
       if (!q) return '';
       return `<a class="wrong-item" data-go="/question/${id}"><span class="wrong-num">${q.id}</span><span>${esc(q.question)}</span></a>`;
@@ -1593,13 +1593,13 @@ function reviewPage() {
 
   qs<HTMLButtonElement>(page, '#review-due').addEventListener('click', () => {
     if (!dueIds.length) return;
-    renderList('К повторению (первые 50)', dueIds);
-    showToast({ kind: 'info', message: `Показаны ${Math.min(50, dueIds.length)} из ${dueIds.length}` });
+    renderList('К повторению', dueIds);
+    showToast({ kind: 'info', message: `Показаны ${dueIds.length} из ${dueIds.length}` });
   });
   qs<HTMLButtonElement>(page, '#review-weak').addEventListener('click', () => {
     if (!weak.length) return;
-    renderList('Не выученные (первые 50)', weak.map(q => q.id));
-    showToast({ kind: 'info', message: `Показаны ${Math.min(50, weak.length)} из ${weak.length}` });
+    renderList('Не выученные', weak.map(q => q.id));
+    showToast({ kind: 'info', message: `Показано ${weak.length} из ${weak.length}` });
   });
 
   // Populate the detail area by default so the page is never empty.

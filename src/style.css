@@ -597,11 +597,15 @@ body.compact .hero { padding: 28px 24px 22px; }
   .header-inner { flex-wrap: nowrap; gap: 8px; padding: 0; }
   .header-actions { margin-left: auto; gap: 6px; }
 
-  /* Mobile: nav becomes a dropdown drawer, hamburger toggles it. */
+  /* Mobile: nav is a dropdown drawer, toggled by the hamburger.
+   Animate opacity/transform/scale (skip layout). Enter 250ms, exit 150ms,
+   scale 0.97 from the top (origin at the header/trigger). Reduced motion is
+   handled by the global prefers-reduced-motion reset (transition: none). */
   .nav-toggle { display: grid; width: 44px; height: 44px; }
   .nav {
     position: absolute; left: 0; right: 0; top: 100%;
-    display: none; flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 2px;
+    flex: none; flex-wrap: nowrap;
+    flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 2px;
     padding: 10px 16px calc(16px + env(safe-area-inset-bottom));
     background: var(--surface);
     border-bottom: 1px solid var(--border-soft);
@@ -609,8 +613,17 @@ body.compact .hero { padding: 28px 24px 22px; }
     max-height: 78dvh; overflow-y: auto;
     overscroll-behavior: contain;
     z-index: 40;
+    transform-origin: top center;
+    /* closed */
+    opacity: 0; visibility: hidden; pointer-events: none;
+    transform: translateY(-8px) scale(0.97);
+    transition: opacity 150ms ease-out, transform 150ms cubic-bezier(0.2, 0, 0, 1), visibility 0s linear 150ms;
   }
-  .site-header.nav-open .nav { display: flex; }
+  .site-header.nav-open .nav {
+    opacity: 1; visibility: visible; pointer-events: auto;
+    transform: translateY(0) scale(1);
+    transition: opacity 250ms ease-out, transform 250ms cubic-bezier(0.2, 0, 0, 1), visibility 0s;
+  }
   .nav-link {
     padding: 13px 14px; font-size: 1rem; border-radius: var(--radius-sm);
     min-height: 46px; justify-content: flex-start;
@@ -618,7 +631,10 @@ body.compact .hero { padding: 28px 24px 22px; }
   .nav-backdrop {
     position: fixed; inset: 0; z-index: 30;
     background: color-mix(in srgb, var(--ink) 38%, transparent);
+    opacity: 0; visibility: hidden; pointer-events: none;
+    transition: opacity 150ms ease-out, visibility 0s linear 150ms;
   }
+  .nav-backdrop.on { opacity: 1; visibility: visible; pointer-events: auto; transition: opacity 150ms ease-out, visibility 0s; }
 
   .hero { padding: 32px 18px 26px; }
   .hero h1 { font-size: 1.75rem; }
