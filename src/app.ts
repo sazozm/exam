@@ -48,6 +48,8 @@ const ICONS = {
   bookmark: '<path d="M6 4h12v17l-6-4-6 4z"/>',
   printer: '<path d="M6 9V3h12v6"/><rect x="5" y="9" width="14" height="8" rx="2"/><path d="M6 14h14v8H6z"/>',
   settings: '<circle cx="12" cy="12" r="3"/><path d="M12 3v2m0 14v2M4.2 7.6l1.5 1.5m8.6 8.6 1.5 1.5M19.8 7.6l-1.5 1.5M7 12H5m14 0h-2M5.6 16.4l-1.5 1.5M17.9 8.1l-1.5 1.5"/>',
+  menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
+  close: '<path d="M6 6l12 12M18 6 6 18"/>',
 };
 
 function icon(name: keyof typeof ICONS, size = 18): string {
@@ -341,7 +343,7 @@ function buildShell() {
     <header class="site-header">
       <div class="header-inner">
         <a href="#/" class="logo" data-go="/">${icon('book', 22)}<span>OMA</span></a>
-        <nav class="nav" aria-label="Основная навигация">
+        <nav class="nav" id="primary-nav" aria-label="Основная навигация">
           <a class="nav-link" data-go="/" data-nav="/">${icon('home', 17)}<span>Главная</span></a>
           <a class="nav-link" data-go="/sections" data-nav="/sections">${icon('sections', 17)}<span>Разделы</span></a>
           <a class="nav-link" data-go="/questions" data-nav="/questions">${icon('list', 17)}<span>Вопросы</span></a>
@@ -356,10 +358,12 @@ function buildShell() {
           <a class="nav-link" data-go="/review" data-nav="/review">${icon('flip', 17)}<span>Повторение</span></a>
         </nav>
         <div class="header-actions">
+          <button class="icon-btn nav-toggle" id="nav-toggle" type="button" aria-expanded="false" aria-controls="primary-nav" aria-label="Меню навигации" title="Меню">${icon('menu', 20)}</button>
           <button class="icon-btn" id="btn-theme" type="button" title="Переключить тему" aria-label="Переключить тему"></button>
         </div>
       </div>
     </header>
+    <div class="nav-backdrop" id="nav-backdrop" hidden></div>
     <div class="edge-bar" id="edge-bar" role="complementary" aria-label="Последние действия и сброс">
       <div class="edge-actions">
         <span class="edge-label">Последние действия:</span>
@@ -373,6 +377,31 @@ function buildShell() {
   updateThemeButton();
   qs<HTMLButtonElement>(appRoot, '#btn-theme').addEventListener('click', () => store.toggleTheme());
   store.subscribe(updateThemeButton);
+
+  // Mobile nav: hamburger toggles a dropdown drawer; closes on link, backdrop, Escape, or resize.
+  const navToggle = qs<HTMLButtonElement>(appRoot, '#nav-toggle');
+  const navEl = qs<HTMLElement>(appRoot, '#primary-nav');
+  const backdrop = qs<HTMLDivElement>(appRoot, '#nav-backdrop');
+  const header = qs<HTMLElement>(appRoot, '.site-header');
+
+  function setNavOpen(open: boolean) {
+    header.classList.toggle('nav-open', open);
+    navToggle.setAttribute('aria-expanded', String(open));
+    navToggle.innerHTML = icon(open ? 'close' : 'menu', 20);
+    backdrop.hidden = !open;
+  }
+  navToggle.addEventListener('click', () => setNavOpen(!header.classList.contains('nav-open')));
+  backdrop.addEventListener('click', () => setNavOpen(false));
+  // Close after navigating via a link inside the drawer.
+  navEl.addEventListener('click', (e) => {
+    if ((e.target as Element).closest('a')) setNavOpen(false);
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && header.classList.contains('nav-open')) setNavOpen(false);
+  });
+  window.addEventListener('resize', () => {
+    if (window.innerWidth > 720 && header.classList.contains('nav-open')) setNavOpen(false);
+  });
 
   // One delegated listener for every [data-go] link/button in the shell.
   appRoot.addEventListener('click', (e) => {

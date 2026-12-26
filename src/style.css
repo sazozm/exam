@@ -102,6 +102,7 @@ code {
 .nav-link.active { background: color-mix(in srgb, var(--violet) 16%, var(--surface)); color: var(--violet-soft); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--violet) 35%, transparent); }
 .nav-link .icon { opacity: 0.8; }
 .header-actions { display: flex; gap: 10px; align-items: center; }
+.nav-toggle { display: none; } /* shown only in the mobile drawer media query */
 .icon-btn {
   width: 36px; height: 36px; border-radius: var(--radius-sm);
   border: 1px solid var(--border); color: var(--muted);
@@ -592,11 +593,33 @@ body.compact .hero { padding: 28px 24px 22px; }
 /* Responsive */
 @media (max-width: 720px) {
   .reset-grid { grid-template-columns: 1fr; }
-  .site-header { padding: 10px 18px; }
-  .header-inner { flex-wrap: wrap; gap: 10px; }
-  .header-actions { margin-left: auto; }
-  .nav { order: 3; width: 100%; justify-content: center; flex-wrap: wrap; }
-  .nav-link { padding: 6px 10px; font-size: 0.86rem; }
+  .site-header { padding: 8px 16px; }
+  .header-inner { flex-wrap: nowrap; gap: 8px; padding: 0; }
+  .header-actions { margin-left: auto; gap: 6px; }
+
+  /* Mobile: nav becomes a dropdown drawer, hamburger toggles it. */
+  .nav-toggle { display: grid; width: 44px; height: 44px; }
+  .nav {
+    position: absolute; left: 0; right: 0; top: 100%;
+    display: none; flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 2px;
+    padding: 10px 16px calc(16px + env(safe-area-inset-bottom));
+    background: var(--surface);
+    border-bottom: 1px solid var(--border-soft);
+    box-shadow: var(--shadow-md);
+    max-height: 78dvh; overflow-y: auto;
+    overscroll-behavior: contain;
+    z-index: 40;
+  }
+  .site-header.nav-open .nav { display: flex; }
+  .nav-link {
+    padding: 13px 14px; font-size: 1rem; border-radius: var(--radius-sm);
+    min-height: 46px; justify-content: flex-start;
+  }
+  .nav-backdrop {
+    position: fixed; inset: 0; z-index: 30;
+    background: color-mix(in srgb, var(--ink) 38%, transparent);
+  }
+
   .hero { padding: 32px 18px 26px; }
   .hero h1 { font-size: 1.75rem; }
   .stats { grid-template-columns: 1fr 1fr; gap: 10px; padding: 0 18px; }
