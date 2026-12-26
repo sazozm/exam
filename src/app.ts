@@ -5,6 +5,7 @@ import type { Hotkeys, Progress, Question, ReviewState, Section, Status, StoreSt
 import { createReview, isDue, scheduleReview, type Rating } from './lib/spaced';
 import { buildGlossary, searchGlossary } from './lib/glossary';
 import { TIMELINE } from './data/timeline';
+import { SOURCES } from './data/sources';
 
 // Все вопросы (базовые 1–60 + углублённые 101–122).
 const ALL_Q: Question[] = [...QUESTIONS, ...EXTRA_QUESTIONS];
@@ -50,6 +51,7 @@ const ICONS = {
   settings: '<circle cx="12" cy="12" r="3"/><path d="M12 3v2m0 14v2M4.2 7.6l1.5 1.5m8.6 8.6 1.5 1.5M19.8 7.6l-1.5 1.5M7 12H5m14 0h-2M5.6 16.4l-1.5 1.5M17.9 8.1l-1.5 1.5"/>',
   menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
   close: '<path d="M6 6l12 12M18 6 6 18"/>',
+  download: '<path d="M12 4v11m0 0 4-4m-4 4-4-4M5 19h14"/>',
 };
 
 function icon(name: keyof typeof ICONS, size = 18): string {
@@ -356,6 +358,7 @@ function buildShell() {
           <a class="nav-link" data-go="/glossary" data-nav="/glossary">${icon('book', 17)}<span>Словарь</span></a>
           <a class="nav-link" data-go="/timeline" data-nav="/timeline">${icon('sections', 17)}<span>Хронология</span></a>
           <a class="nav-link" data-go="/review" data-nav="/review">${icon('flip', 17)}<span>Повторение</span></a>
+          <a class="nav-link" data-go="/sources" data-nav="/sources">${icon('book', 17)}<span>Источники</span></a>
         </nav>
         <div class="header-actions">
           <button class="icon-btn nav-toggle" id="nav-toggle" type="button" aria-expanded="false" aria-controls="primary-nav" aria-label="Меню навигации" title="Меню">${icon('menu', 20)}</button>
@@ -495,6 +498,7 @@ function router() {
   else if (path === '/glossary') output = glossaryPage();
   else if (path === '/timeline') output = timelinePage();
   else if (path === '/review') output = reviewPage();
+  else if (path === '/sources') output = sourcesPage();
   else output = notFoundPage();
 
   renderView(output);
@@ -1538,6 +1542,118 @@ function timelinePage() {
     void i;
   });
   list.appendChild(frag2);
+  frag.appendChild(page);
+  return frag;
+}
+
+// ---------- Sources (library of uploaded materials) ----------
+
+const BASE = import.meta.env.BASE_URL;
+const sourcePdfUrl = (id: string) => `${BASE}sources/pdf/${id}.pdf`;
+const sourceWordUrl = (id: string) => `${BASE}sources/word/${id}.docx`;
+
+function fmtSize(bytes: number): string {
+  if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
+}
+
+function kindLabel(kind: string): string {
+  return ({ ppt: 'PowerPoint', pptx: 'PowerPoint', docx: 'Word', pdf: 'PDF' } as Record<string, string>)[kind] ?? kind;
+}
+
+function sourcesPage() {
+  const frag = document.createDocumentFragment();
+  const page = html(`
+    <section class="page">
+      <div class="page-head">
+        <div><h2 class="section-title">Источники</h2><p class="page-sub">Исходный материал лекций и разделов: просмотр (PDF) и скачивание (PDF/Word)</p></div>
+        <a class="btn btn-outline" data-go="/">${icon('left', 16)} На главную</a>
+      </div>
+      <div class="sources-toolbar">
+        <span class="muted small">Всего материалов: ${SOURCES.length}</span>
+        <span class="muted small">PDF — для просмотра и скачивания · Word — для редактирования (создан из PPT/DOCX)</span>
+      </div>
+      <div class="sources-grid" id="sources-grid"></div>
+    </section>
+  `);
+
+  const grid = qs(page, '#sources-grid');
+  const frag2 = document.createDocumentFragment();
+
+  SOURCES.forEach((s) => {
+    const card = html(`
+      <article class="source-card">
+        <div class="source-card-head">
+          <span class="source-kind">${esc(kindLabel(s.kind))}</span>
+          <span class="source-num">№${s.id}</span>
+        </div>
+        <h3 class="source-title" title="${esc(s.title)}">${esc(s.title)}</h3>
+        <div class="source-actions">
+          ${s.hasPdf ? `<a class="btn btn-primary btn-sm" data-view-pdf="${s.id}">${icon('book', 15)} Прочитать (PDF)</a>` : ''}
+          ${s.hasWord ? `<a class="btn btn-outline btn-sm" href="${sourceWordUrl(s.id)}" download="${esc(s.title.replace(/\.(pptx?|docx)$/, '.docx'))}">${icon('download', 15)} Word (.docx)</a>` : ''}
+          ${s.hasPdf ? `<a class="btn btn-ghost btn-sm" href="${sourcePdfUrl(s.id)}" download>${icon('download', 15)} PDF</a>` : ''}
+        </div>
+        <div class="source-meta">
+          ${s.hasPdf ? `<span class="muted small">PDF: ${fmtSize(s.pdfSize)}</span>` : ''}
+          ${s.hasWord ? `<span class="muted small">Word: ${fmtSize(s.wordSize)}</span>` : ''}
+        </div>
+      </article>
+    `);
+    frag2.appendChild(card);
+  });
+  grid.appendChild(frag2);
+
+  // PDF viewer modal
+  let modal = qs<HTMLDivElement>(appRoot, '#pdf-modal');
+  if (!modal) {
+    modal = html(`
+      <div class="pdf-modal" id="pdf-modal" hidden>
+        <div class="pdf-modal-backdrop" data-close-pdf></div>
+        <div class="pdf-modal-inner" role="dialog" aria-modal="true" aria-label="Просмотр PDF">
+          <div class="pdf-modal-head">
+            <span class="pdf-modal-title" id="pdf-modal-title"></span>
+            <button type="button" class="icon-btn" id="pdf-modal-close" aria-label="Закрыть">${icon('close', 20)}</button>
+          </div>
+          <div class="pdf-modal-body"><iframe id="pdf-frame" title="PDF viewer" allow="fullscreen"></iframe></div>
+          <div class="pdf-modal-foot">
+            <a class="btn btn-primary btn-sm" id="pdf-modal-download" download>${icon('download', 15)} Скачать PDF</a>
+          </div>
+        </div>
+      </div>
+    `);
+    appRoot.appendChild(modal);
+  }
+
+  const frame = qs<HTMLIFrameElement>(modal, '#pdf-frame');
+  const titleEl = qs<HTMLSpanElement>(modal, '#pdf-modal-title');
+  const downloadLink = qs<HTMLAnchorElement>(modal, '#pdf-modal-download');
+
+  function openPdf(id: string) {
+    const s = SOURCES.find(x => x.id === id);
+    if (!s || !s.hasPdf) return;
+    titleEl.textContent = s.title;
+    frame.src = sourcePdfUrl(id);
+    downloadLink.href = sourcePdfUrl(id);
+    downloadLink.download = s.title.replace(/\.(pptx?|docx)$/, '.pdf');
+    modal.hidden = false;
+    document.body.style.overflow = 'hidden';
+  }
+  function closePdf() {
+    modal.hidden = true;
+    frame.src = 'about:blank';
+    document.body.style.overflow = '';
+  }
+
+  qsa<HTMLElement>(grid, '[data-view-pdf]').forEach(el => {
+    el.addEventListener('click', (e) => { e.preventDefault(); openPdf(el.dataset.viewPdf!); });
+  });
+  qs<HTMLButtonElement>(modal, '#pdf-modal-close').addEventListener('click', closePdf);
+  modal.addEventListener('click', (e) => {
+    if ((e.target as Element).closest('[data-close-pdf]') || e.target === modal) closePdf();
+  });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !modal.hidden) closePdf(); });
+
   frag.appendChild(page);
   return frag;
 }

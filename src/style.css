@@ -588,7 +588,36 @@ body.compact .hero { padding: 28px 24px 22px; }
 /* Prose line-length for readability */
 .answer-short, .answer-full, .tl-text, .glossary-def, .fc-short, .fc-full { max-width: 70ch; }
 
-/* Timeline / glossary / review responsive tweaks */
+/* ---------- Sources library ---------- */
+.sources-toolbar { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; max-width: 900px; margin: 0 auto 16px; }
+.sources-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px; max-width: 1000px; margin: 0 auto; }
+.source-card { display: flex; flex-direction: column; gap: 10px; padding: 18px; background: var(--surface); border: 1px solid var(--border-soft); border-radius: var(--radius); box-shadow: var(--shadow); transition: border-color .18s, box-shadow .18s, transform .18s; }
+.source-card:hover { border-color: color-mix(in srgb, var(--violet) 40%, var(--border)); box-shadow: var(--glow-violet); transform: translateY(-2px); }
+.source-card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.source-kind { font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--violet-soft); background: color-mix(in srgb, var(--violet) 14%, var(--surface-2)); border: 1px solid color-mix(in srgb, var(--violet) 35%, transparent); padding: 3px 9px; border-radius: 999px; }
+.source-num { font-size: 0.8rem; font-weight: 700; color: var(--muted); font-variant-numeric: tabular-nums; }
+.source-title { margin: 0; font-size: 1rem; line-height: 1.35; color: var(--ink); overflow-wrap: anywhere; }
+.source-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.source-actions .btn { flex: 1 1 auto; justify-content: center; }
+.source-meta { display: flex; gap: 14px; flex-wrap: wrap; margin-top: auto; padding-top: 4px; }
+
+/* PDF viewer modal */
+.pdf-modal { position: fixed; inset: 0; z-index: 200; display: grid; place-items: center; padding: 16px; }
+.pdf-modal[hidden] { display: none; }
+.pdf-modal-backdrop { position: absolute; inset: 0; background: color-mix(in srgb, var(--ink) 60%, transparent); }
+.pdf-modal-inner { position: relative; display: flex; flex-direction: column; width: min(1000px, 100%); height: min(88vh, 900px); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow-lg); overflow: hidden; }
+.pdf-modal-head { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--border-soft); }
+.pdf-modal-title { flex: 1 1 auto; min-width: 0; font-weight: 600; font-size: 0.95rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pdf-modal-body { flex: 1 1 auto; min-height: 0; background: var(--surface-3); }
+.pdf-modal-body iframe { width: 100%; height: 100%; border: 0; }
+.pdf-modal-foot { display: flex; justify-content: flex-end; gap: 10px; padding: 12px 16px; border-top: 1px solid var(--border-soft); }
+
+@media (max-width: 640px) {
+  .sources-grid { grid-template-columns: 1fr; }
+  .pdf-modal-inner { height: 92vh; }
+  .pdf-modal { padding: 0; }
+  .pdf-modal-inner { border: 0; border-radius: 0; height: 100dvh; }
+}
 @media (max-width: 640px) {
   .timeline { padding-left: 18px; }
   .tl-event { padding-left: 16px; }
