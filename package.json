@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "test": "node --test tests/spaced.test.ts tests/glossary.test.ts tests/integration.test.ts",
+    "test": "node --test tests/spaced.test.ts tests/glossary.test.ts tests/integration.test.ts tests/export.test.ts",
     "preview": "vite preview"
   },
   "devDependencies": {

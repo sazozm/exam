@@ -6,6 +6,13 @@ import { createReview, isDue, scheduleReview, type Rating } from './lib/spaced';
 import { buildGlossary, searchGlossary } from './lib/glossary';
 import { TIMELINE } from './data/timeline';
 import { SOURCES } from './data/sources';
+import {
+  buildQuestionsDocx,
+  buildQuestionsHtml,
+  buildQuestionsMarkdown,
+  type ExportFormat,
+  type ExportOptions,
+} from './lib/export';
 
 // Все вопросы (базовые 1–60 + углублённые 101–122).
 const ALL_Q: Question[] = [...QUESTIONS, ...EXTRA_QUESTIONS];
@@ -14,6 +21,26 @@ const STORAGE_KEY = 'oma_exam_state_v1';
 
 // Защита от повторов: последний набор вопросов теста.
 let lastTestIds: number[] = [];
+
+// Все активные таймеры теста/блица: сбрасываются при уходе со страницы.
+const activeIntervals = new Set<number>();
+
+function startInterval(fn: () => void, ms: number): number {
+  const id = window.setInterval(fn, ms);
+  activeIntervals.add(id);
+  return id;
+}
+
+function stopInterval(id: number | null): void {
+  if (id === null) return;
+  window.clearInterval(id);
+  activeIntervals.delete(id);
+}
+
+function stopAllIntervals(): void {
+  for (const id of activeIntervals) window.clearInterval(id);
+  activeIntervals.clear();
+}
 
 const STATUS_LABEL: Record<Status, string> = {
   unknown: 'Не изучено',
@@ -79,21 +106,70 @@ function loadStore(): StoreState {
         }
       }
     }
-    const settings: StoreState['settings'] = { themeMode: 'system', compact: false, autoMistakes: false, scale: 100, hotkeys: DEFAULT_HOTKEYS, ...(parsed.settings ?? {}) };
-    settings.hotkeys = { ...DEFAULT_HOTKEYS, ...(settings.hotkeys ?? {}) };
+    const rawSettings = (parsed.settings && typeof parsed.settings === 'object' ? parsed.settings : {}) as Partial<StoreState['settings']>;
+    const rawHotkeys = (rawSettings.hotkeys && typeof rawSettings.hotkeys === 'object' ? rawSettings.hotkeys : {}) as Partial<Hotkeys>;
+    const keyOr = (value: unknown, fallback: string): string =>
+      typeof value === 'string' && value.trim() ? value.trim().slice(0, 24) : fallback;
+    const rawScale = typeof rawSettings.scale === 'number' && Number.isFinite(rawSettings.scale) ? Math.round(rawSettings.scale) : 100;
+    // Migrate older saves that only stored `theme` and had no `settings.themeMode`.
+    const legacyTheme = parsed.theme === 'light' ? 'light' : parsed.theme === 'dark' ? 'dark' : null;
+    const themeMode = rawSettings.themeMode === 'light' || rawSettings.themeMode === 'dark'
+      ? rawSettings.themeMode
+      : rawSettings.themeMode === 'system' ? 'system' : (legacyTheme ?? 'system');
+    const settings: StoreState['settings'] = {
+      themeMode,
+      compact: rawSettings.compact === true,
+      autoMistakes: rawSettings.autoMistakes === true,
+      scale: Math.min(150, Math.max(80, rawScale)),
+      hotkeys: {
+        enabled: rawHotkeys.enabled !== false,
+        flip: keyOr(rawHotkeys.flip, DEFAULT_HOTKEYS.flip),
+        back: keyOr(rawHotkeys.back, DEFAULT_HOTKEYS.back),
+        next: keyOr(rawHotkeys.next, DEFAULT_HOTKEYS.next),
+        prev: keyOr(rawHotkeys.prev, DEFAULT_HOTKEYS.prev),
+        rates: rawHotkeys.rates !== false,
+      },
+    };
     const reviews: Record<string, ReviewState> = {};
     if (parsed.reviews && typeof parsed.reviews === 'object') {
       for (const [key, value] of Object.entries(parsed.reviews)) {
-        if (value && typeof value === 'object' && typeof value.due === 'number' && typeof value.ease === 'number') {
-          reviews[key] = value;
+        if (!value || typeof value !== 'object') continue;
+        const r = value as Partial<ReviewState>;
+        if (typeof r.due !== 'number' || !Number.isFinite(r.due)
+          || typeof r.ease !== 'number' || !Number.isFinite(r.ease)) continue;
+        reviews[key] = {
+          ease: r.ease,
+          intervalDays: typeof r.intervalDays === 'number' && Number.isFinite(r.intervalDays) ? r.intervalDays : 0,
+          reps: typeof r.reps === 'number' && Number.isFinite(r.reps) ? r.reps : 0,
+          lapses: typeof r.lapses === 'number' && Number.isFinite(r.lapses) ? r.lapses : 0,
+          due: r.due,
+        };
+      }
+    }
+    const knownIds = new Set(ALL_Q.map(q => q.id));
+    const bookmarks: number[] = [];
+    if (Array.isArray(parsed.bookmarks)) {
+      for (const id of parsed.bookmarks) {
+        if (typeof id === 'number' && knownIds.has(id) && !bookmarks.includes(id)) bookmarks.push(id);
+      }
+    }
+    const history: StoreState['history'] = [];
+    if (Array.isArray(parsed.history)) {
+      for (const item of parsed.history) {
+        if (!item || typeof item !== 'object') continue;
+        const h = item as Partial<StoreState['history'][number]>;
+        if (typeof h.t === 'number' && Number.isFinite(h.t)
+          && typeof h.id === 'number' && knownIds.has(h.id)
+          && (h.status === 'unknown' || h.status === 'learning' || h.status === 'known')) {
+          history.push({ t: h.t, id: h.id, status: h.status });
         }
       }
     }
     return {
       theme: parsed.theme === 'light' ? 'light' : 'dark',
       status,
-      bookmarks: Array.isArray(parsed.bookmarks) ? parsed.bookmarks.filter((n): n is number => typeof n === 'number') : [],
-      history: Array.isArray(parsed.history) ? parsed.history : [],
+      bookmarks,
+      history: history.slice(-500),
       reviews,
       settings,
     };
@@ -129,11 +205,13 @@ class Store {
 
   toggleTheme() {
     this.state.theme = this.state.theme === 'light' ? 'dark' : 'light';
-    document.documentElement.setAttribute('data-theme', this.state.theme);
+    this.state.settings.themeMode = this.state.theme;
+    this.applySettings();
     this.save();
   }
 
   setStatus(id: number, status: Status) {
+    if (this.state.status[String(id)] === status) return;
     this.state.status[String(id)] = status;
     this.logHistory(id, status);
     this.save();
@@ -173,6 +251,8 @@ class Store {
   reset() {
     this.state.status = {};
     this.state.reviews = {};
+    this.state.history = [];
+    lastTestIds = [];
     this.save();
   }
 
@@ -194,7 +274,6 @@ class Store {
   logHistory(id: number, status: Status) {
     this.state.history.push({ t: Date.now(), id, status });
     if (this.state.history.length > 500) this.state.history = this.state.history.slice(-500);
-    this.save();
   }
 
   getHistory() {
@@ -221,7 +300,9 @@ class Store {
     const theme = this.resolveTheme();
     this.state.theme = theme;
     document.documentElement.setAttribute('data-theme', theme);
-    document.documentElement.classList.toggle('compact', this.state.settings.compact);
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+    if (meta) meta.content = theme === 'light' ? '#f4f5fa' : '#080a16';
+    if (document.body) document.body.classList.toggle('compact', this.state.settings.compact);
     // Font scale applies to the main content only (not the shell/header).
     const view = document.getElementById('view');
     if (view) view.style.zoom = String(this.state.settings.scale / 100);
@@ -276,7 +357,7 @@ function progressBar(pct: number, label: string): string {
   return `
     <div class="progress-card">
       <div class="progress-head"><span>${esc(label)}</span><strong>${pct}%</strong></div>
-      <div class="progress-track" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100">
+      <div class="progress-track" role="progressbar" aria-label="${esc(label)}" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100">
         <div class="progress-fill" style="width:${pct}%"></div>
       </div>
     </div>
@@ -302,6 +383,19 @@ function shuffle<T>(items: T[]): T[] {
     [arr[i], arr[j]] = [arr[j], arr[i]];
   }
   return arr;
+}
+
+function normalizeHotkey(key: string): string {
+  if (key === ' ') return 'Space';
+  return key.length === 1 ? key.toLowerCase() : key;
+}
+
+/** Add real hrefs to dynamically inserted `a[data-go]` links for keyboard access. */
+function syncGoHrefs(root: ParentNode): void {
+  qsa<HTMLAnchorElement>(root, 'a[data-go]:not([href])').forEach(a => {
+    const target = a.dataset.go;
+    if (target) a.setAttribute('href', '#' + target);
+  });
 }
 
 function navigate(path: string) {
@@ -338,7 +432,7 @@ function showToast(notice: Notice): void {
 
 // ---------- Shell & Router ----------
 
-const appRoot = qs(document, '#app');
+const appRoot = qs<HTMLElement>(document, '#app');
 
 function buildShell() {
   appRoot.innerHTML = `
@@ -377,15 +471,24 @@ function buildShell() {
     <div class="toast-container" id="toast-container" role="status" aria-live="polite" aria-atomic="true"></div>
     <main id="view" class="view"></main>
   `;
+  // Give every shell link a real href (keyboard access, open-in-new-tab, status bar).
+  syncGoHrefs(appRoot);
   updateThemeButton();
   qs<HTMLButtonElement>(appRoot, '#btn-theme').addEventListener('click', () => store.toggleTheme());
   store.subscribe(updateThemeButton);
 
   // Mobile nav: hamburger toggles a dropdown drawer; closes on link, backdrop, Escape, or resize.
   const navToggle = qs<HTMLButtonElement>(appRoot, '#nav-toggle');
-  const navEl = qs<HTMLElement>(appRoot, '#primary-nav');
   const backdrop = qs<HTMLDivElement>(appRoot, '#nav-backdrop');
   const header = qs<HTMLElement>(appRoot, '.site-header');
+
+  // Keep sticky question navigation below the (possibly wrapped) sticky header.
+  const syncHeaderHeight = () => {
+    document.documentElement.style.setProperty('--header-h', `${header.offsetHeight}px`);
+  };
+  syncHeaderHeight();
+  if (typeof ResizeObserver !== 'undefined') new ResizeObserver(syncHeaderHeight).observe(header);
+  else window.addEventListener('resize', syncHeaderHeight);
 
   function setNavOpen(open: boolean) {
     header.classList.toggle('nav-open', open);
@@ -395,12 +498,12 @@ function buildShell() {
   }
   navToggle.addEventListener('click', () => setNavOpen(!header.classList.contains('nav-open')));
   backdrop.addEventListener('click', () => setNavOpen(false));
-  // Close after navigating via a link inside the drawer.
-  navEl.addEventListener('click', (e) => {
-    if ((e.target as Element).closest('a')) setNavOpen(false);
-  });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && header.classList.contains('nav-open')) setNavOpen(false);
+    if (e.key === 'Escape' && header.classList.contains('nav-open')) {
+      e.preventDefault();
+      e.stopPropagation();
+      setNavOpen(false);
+    }
   });
   window.addEventListener('resize', () => {
     if (window.innerWidth > 720 && header.classList.contains('nav-open')) setNavOpen(false);
@@ -408,9 +511,12 @@ function buildShell() {
 
   // One delegated listener for every [data-go] link/button in the shell.
   appRoot.addEventListener('click', (e) => {
+    // Let the browser handle modified clicks on real links (new tab/window).
+    if (e instanceof MouseEvent && (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0)) return;
     const target = (e.target as Element).closest<HTMLElement>('[data-go]');
     if (!target || target.hasAttribute('disabled')) return;
     e.preventDefault();
+    if (header.classList.contains('nav-open')) setNavOpen(false);
     navigate(target.dataset.go!);
   });
 
@@ -427,11 +533,11 @@ function buildShell() {
   }
 
   qs<HTMLButtonElement>(appRoot, '#edge-reset').addEventListener('click', () => {
-    if (confirm('Сбросить все отметки о изученных вопросах?')) {
+    if (confirm('Сбросить отметки, историю и расписание повторений? Закладки сохранятся.')) {
       store.reset();
       updateEdgeBar();
       showToast({ kind: 'info', message: 'Прогресс сброшен' });
-      if ((location.hash.slice(1) || '/') === '/') renderView(homePage());
+      router();
     }
   });
 
@@ -451,17 +557,24 @@ let view: HTMLElement;
 
 function renderView(content: Node) {
   view.replaceChildren(content);
+  // Real hrefs make all data-go anchors keyboard-accessible and shareable.
+  syncGoHrefs(view);
   window.scrollTo({ top: 0, behavior: 'instant' });
 }
 
 function markActiveNav(path: string) {
-  const rootPath = '/' + (path.split('/')[1] || '');
+  const rootPath = path.startsWith('/question/') ? '/questions' : '/' + (path.split('/')[1] || '');
   qsa<HTMLElement>(appRoot, '[data-nav]').forEach(a => {
-    a.classList.toggle('active', a.dataset.nav === rootPath);
+    const active = a.dataset.nav === rootPath;
+    a.classList.toggle('active', active);
+    if (active) a.setAttribute('aria-current', 'page');
+    else a.removeAttribute('aria-current');
   });
 }
 
 function router() {
+  stopAllIntervals();
+  closePdfViewer();
   let path = location.hash.slice(1).split('?')[0] || '/';
   markActiveNav(path);
 
@@ -519,7 +632,7 @@ function notFoundPage() {
 function sectionCard(s: Section, index: number): HTMLElement {
   const { known, total, pct } = store.progress(s.key);
   return html(`
-    <article class="section-card" data-go="/questions/${s.key}" tabindex="0" role="link" aria-label="${esc(s.title)}">
+    <a class="section-card" href="#/questions/${s.key}" data-go="/questions/${s.key}">
       <div class="section-card-top">
         <span class="section-num">${String(index + 1).padStart(2, '0')}</span>
         <span class="section-count">${known}/${total}</span>
@@ -528,7 +641,7 @@ function sectionCard(s: Section, index: number): HTMLElement {
       <p class="section-card-sub">${esc(s.subtitle)}</p>
       <p class="section-card-meta">${esc(s.lecture)}</p>
       ${progressBar(pct, 'Выучено')}
-    </article>
+    </a>
   `);
 }
 
@@ -545,10 +658,12 @@ function homePage() {
           <a class="btn btn-primary btn-lg" data-go="/questions">Разобрать вопросы ${icon('right', 18)}</a>
           <a class="btn btn-outline btn-lg" data-go="/flashcards">Карточки</a>
           <a class="btn btn-outline btn-lg" data-go="/test">Пройти тест</a>
+          <button type="button" class="btn btn-outline btn-lg" id="home-download">${icon('download', 18)} Скачать все вопросы и ответы</button>
         </div>
       </div>
     </section>
   `));
+  frag.querySelector<HTMLButtonElement>('#home-download')?.addEventListener('click', () => openExportDialog('all'));
 
   frag.appendChild(html(`
     <section class="stats" aria-label="Статистика прогресса">
@@ -574,7 +689,7 @@ function homePage() {
 
   const bookmarked = store.bookmarks.length;
   const history = store.getHistory().slice(-8).reverse();
-  const questionById = new Map(QUESTIONS.map(q => [q.id, q]));
+  const questionById = new Map(ALL_Q.map(q => [q.id, q]));
   const historyRows = history.map(h => {
     const q = questionById.get(h.id);
     const text = q ? q.question : `Вопрос №${h.id}`;
@@ -613,12 +728,10 @@ function homePage() {
   `);
 
   qs<HTMLButtonElement>(resetPage, '#home-reset')?.addEventListener('click', () => {
-    if (confirm('Сбросить все отметки о изученных вопросах?')) {
+    if (confirm('Сбросить отметки, историю и расписание повторений? Закладки сохранятся.')) {
       store.reset();
       showToast({ kind: 'info', message: 'Прогресс сброшен' });
-      // Re-render current view so counts/actions update immediately.
-      const route = location.hash.slice(1) || '/';
-      renderView(route === '/' ? homePage() : notFoundPage());
+      router();
     }
   });
 
@@ -673,6 +786,7 @@ function questionsPage(sectionKey: string) {
           <p class="page-sub">${section ? esc(section.subtitle) : 'Поиск, фильтры и быстрая отметка статуса'}</p>
         </div>
         <div class="page-actions">
+          <button type="button" class="btn btn-primary" id="btn-download-qa">${icon('download', 16)} Скачать вопросы и ответы</button>
           <a class="btn btn-outline" data-go="/flashcards${section ? '/' + section.key : ''}">${icon('cards', 16)} Карточки</a>
         </div>
       </div>
@@ -711,6 +825,8 @@ function questionsPage(sectionKey: string) {
   const extrasChk = qs<HTMLInputElement>(page, '#q-extras');
   let shuffleOn = false;
   let showExtras = false;
+  let shuffleOrder: number[] = [];
+  let shuffleKey = '';
 
   function baseList(): Question[] {
     return showExtras ? ALL_Q : QUESTIONS;
@@ -748,10 +864,23 @@ function questionsPage(sectionKey: string) {
       return termMatches(q, term, scope);
     });
     let listItems = filtered;
-    if (listItems.length && shuffleOn) listItems = shuffle(listItems);
-    const prog = store.progress(sec === '' || sec === 'all' ? undefined : sec);
-    const totalBase = baseList().length;
-    summary.textContent = `${listItems.length} из ${totalBase} вопросов · выучено ${prog.known} (${totalBase ? Math.round((prog.known / totalBase) * 100) : 0}%)`;
+    const filterKey = JSON.stringify([term, st, sec, scope, showExtras]);
+    if (listItems.length && shuffleOn) {
+      if (shuffleKey !== filterKey) {
+        shuffleOrder = shuffle(baseList().map(q => q.id));
+        shuffleKey = filterKey;
+      }
+      const pos = new Map(shuffleOrder.map((id, i) => [id, i]));
+      listItems = [...listItems].sort((a, b) =>
+        (pos.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (pos.get(b.id) ?? Number.MAX_SAFE_INTEGER)
+      );
+    } else if (!shuffleOn) {
+      shuffleKey = '';
+    }
+    const pool = baseList().filter(q => sec === '' || sec === 'all' || q.sectionKey === sec);
+    const known = pool.filter(q => store.getStatus(q.id) === 'known').length;
+    const totalBase = pool.length;
+    summary.textContent = `${listItems.length} из ${totalBase} вопросов · выучено ${known} (${totalBase ? Math.round((known / totalBase) * 100) : 0}%)`;
     list.innerHTML = '';
     if (!listItems.length) {
       list.appendChild(html('<div class="empty">По вашему запросу вопросов не найдено</div>'));
@@ -774,10 +903,15 @@ function questionsPage(sectionKey: string) {
         store.setStatus(q.id, status === 'known' ? 'unknown' : 'known');
         render();
       });
+      row.addEventListener('click', (e) => {
+        if ((e.target as Element).closest('a, button')) return;
+        navigate(`/question/${q.id}`);
+      });
       list.appendChild(row);
     });
   }
 
+  qs<HTMLButtonElement>(page, '#btn-download-qa').addEventListener('click', () => openExportDialog(sectionKey));
   search.addEventListener('input', render);
   scopeSel.addEventListener('change', render);
   sectionSel.addEventListener('change', () => {
@@ -787,14 +921,16 @@ function questionsPage(sectionKey: string) {
   statusSel.addEventListener('change', render);
   qs<HTMLButtonElement>(page, '#btn-shuffle').addEventListener('click', () => {
     shuffleOn = !shuffleOn;
+    shuffleKey = '';
     render();
   });
   qs<HTMLButtonElement>(page, '#btn-reset-filters').addEventListener('click', () => {
     search.value = '';
-    sectionSel.value = sectionKey;
+    sectionSel.value = sectionKey === 'all' ? '' : sectionKey;
     statusSel.value = '';
     scopeSel.value = 'all';
     shuffleOn = false;
+    shuffleKey = '';
     if (extrasChk) extrasChk.checked = false;
     showExtras = false;
     render();
@@ -802,19 +938,14 @@ function questionsPage(sectionKey: string) {
 
   if (extrasChk) extrasChk.addEventListener('change', () => {
     showExtras = extrasChk.checked;
-    if (showExtras && sectionSel.value !== '' && sectionSel.value !== 'all') {
-      // Show all deep questions across sections when enabling the extras filter.
-      sectionSel.value = 'all';
-    }
     render();
   });
 
-  // Restore saved filters
+  // Restore saved filters (the section itself always comes from the route).
   try {
     const saved = JSON.parse(localStorage.getItem('oma-filters') || 'null');
     if (saved) {
       search.value = saved.q || '';
-      sectionSel.value = saved.sec || sectionKey;
       statusSel.value = saved.st || '';
       scopeSel.value = saved.scope || 'all';
       shuffleOn = !!saved.shuffle;
@@ -841,12 +972,12 @@ function questionPage(id: number) {
     <section class="page question-page">
       <div class="sticky-qnav">
         <button type="button" class="btn btn-outline" id="qnav-prev" ${prev ? '' : 'disabled'}>${icon('left', 16)} Предыдущий</button>
-        <span class="page-meta">Вопрос ${q.id} / ${ALL_Q.length}</span>
+        <span class="page-meta">Вопрос ${q.id} · ${idx + 1} из ${ALL_Q.length}</span>
         <button type="button" class="btn btn-outline" id="qnav-next" ${next ? '' : 'disabled'}>Следующий ${icon('right', 16)}</button>
       </div>
       <div class="page-head">
         <a class="btn btn-outline" data-go="/questions/${q.sectionKey}">${icon('left', 16)} К списку</a>
-        <span class="page-meta">Вопрос ${q.id} из ${ALL_Q.length} · ${esc(q.lecture)}</span>
+        <span class="page-meta">Вопрос №${q.id} · ${idx + 1} из ${ALL_Q.length} · ${esc(q.lecture)}</span>
       </div>
       <article class="card-panel">
         <p class="card-section">${esc(q.section)}</p>
@@ -961,10 +1092,10 @@ function flashcardsPage(sectionKey: string) {
           <option value="0">Все карточки</option>
         </select>
         <label class="check-label">Своё количество:
-          <input type="number" id="fc-custom" min="1" value="10" style="width:80px;padding:8px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);color:var(--ink)" />
+          <input type="number" id="fc-custom" min="1" placeholder="напр. 15" style="width:100px;padding:8px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);color:var(--ink)" />
         </label>
         <label class="check-label"><input type="checkbox" id="fc-unknown" /> Только невыученные</label>
-        <label class="check-label"><input type="checkbox" id="fc-due" /> Только к повторению (из-за себя)</label>
+        <label class="check-label"><input type="checkbox" id="fc-due" /> Только к повторению (по интервалам)</label>
         <button type="button" class="btn btn-ghost" id="fc-shuffle">Перемешать</button>
       </div>
       <div id="fc-area"></div>
@@ -975,9 +1106,11 @@ function flashcardsPage(sectionKey: string) {
   const countSel = qs<HTMLSelectElement>(page, '#fc-count');
   const unknownOnly = qs<HTMLInputElement>(page, '#fc-unknown');
   const dueOnly = qs<HTMLInputElement>(page, '#fc-due');
+  const fcCustom = qs<HTMLInputElement>(page, '#fc-custom');
   const area = qs(page, '#fc-area');
   let index = 0;
   let flipped = false;
+  let deck: Question[] = [];
 
   function currentBase(): Question[] {
     const sec = sectionSel.value;
@@ -987,31 +1120,37 @@ function flashcardsPage(sectionKey: string) {
   }
 
   function buildDeck(): Question[] {
-    const base = currentBase();
-    let pool = base;
+    let pool = currentBase();
     if (dueOnly.checked) pool = pool.filter(q => store.isReviewDue(q.id));
-    else if (unknownOnly.checked) pool = pool.filter(q => store.getStatus(q.id) !== 'known');
-    const customEl = document.getElementById('fc-custom') as HTMLInputElement | null;
-    const custom = customEl ? Math.max(0, Number(customEl.value) || 0) : 0;
+    if (unknownOnly.checked) pool = pool.filter(q => store.getStatus(q.id) !== 'known');
+    const rawCustom = fcCustom.value.trim();
+    const custom = rawCustom === '' ? 0 : Math.max(0, Number(rawCustom) || 0);
     const count = custom > 0 ? custom : Number(countSel.value);
-    const selected = count === 0 ? pool : pool.slice(0, Math.min(count, pool.length));
-    return shuffle(selected);
+    const ordered = shuffle(pool);
+    return count === 0 ? ordered : ordered.slice(0, Math.min(count, ordered.length));
+  }
+
+  function resetDeck() {
+    deck = buildDeck();
+    index = 0;
+    flipped = false;
   }
 
   function render() {
-    const deck = buildDeck();
     if (!deck.length) {
       area.innerHTML = `
         <div class="card-panel empty-card">
           <h3>Нет карточек для показа</h3>
-          <p class="muted">Снимите фильтр «Только невыученные» или выберите другой раздел.</p>
+          <p class="muted">Снимите фильтры или выберите другой раздел.</p>
           <button type="button" class="btn btn-primary" id="fc-restart">Показать все карточки</button>
         </div>
       `;
       qs<HTMLButtonElement>(area, '#fc-restart').addEventListener('click', () => {
         unknownOnly.checked = false;
         dueOnly.checked = false;
-        index = 0; flipped = false;
+        fcCustom.value = '';
+        countSel.value = '0';
+        resetDeck();
         render();
       });
       return;
@@ -1045,6 +1184,7 @@ function flashcardsPage(sectionKey: string) {
       </div>
       <div class="fc-link"><a data-go="/question/${q.id}">Открыть полный разбор вопроса →</a></div>
     `;
+    syncGoHrefs(area);
 
     const card = qs<HTMLElement>(area, '#fc-card');
     const flip = () => {
@@ -1053,7 +1193,11 @@ function flashcardsPage(sectionKey: string) {
     };
     card.addEventListener('click', flip);
     card.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); flip(); }
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        e.stopPropagation();
+        flip();
+      }
     });
 
     qs<HTMLButtonElement>(area, '#fc-prev').addEventListener('click', () => {
@@ -1067,11 +1211,24 @@ function flashcardsPage(sectionKey: string) {
         const rate = btn.dataset.rate;
         const rating: Rating = rate === 'known' ? 'good' : rate === 'learning' ? 'hard' : 'again';
         store.recordReview(q.id, rating);
-        const rebuilt = buildDeck();
-        if (rebuilt.length === 0) {
-          index = 0; flipped = false; render(); return;
+        const filterActive = unknownOnly.checked || dueOnly.checked;
+        const matchesNow = (!dueOnly.checked || store.isReviewDue(q.id))
+          && (!unknownOnly.checked || store.getStatus(q.id) !== 'known');
+        if (filterActive && !matchesNow) {
+          // The card dropped out of the active filter — remove it from the deck.
+          deck.splice(index, 1);
+          if (!deck.length) {
+            index = 0; flipped = false; render(); return;
+          }
+          if (index >= deck.length) index = 0;
+        } else if (store.getSettings().autoMistakes && rating !== 'good') {
+          // Автоповтор ошибок: вернуть карточку в конец текущей колоды.
+          const [card] = deck.splice(index, 1);
+          if (index >= deck.length) index = 0;
+          deck.push(card);
+        } else {
+          index = (index + 1) % deck.length;
         }
-        index = Math.min(index, rebuilt.length - 1);
         flipped = false; render();
       });
     });
@@ -1080,16 +1237,18 @@ function flashcardsPage(sectionKey: string) {
   sectionSel.addEventListener('change', () => {
     const target = sectionSel.value === '' || sectionSel.value === 'all' ? '/flashcards' : `/flashcards/${sectionSel.value}`;
     if (target !== location.hash.slice(1)) navigate(target);
+    else { resetDeck(); render(); }
   });
-  countSel.addEventListener('change', () => { index = 0; flipped = false; render(); });
-  const fcCustom = qs<HTMLInputElement>(page, '#fc-custom');
-  if (fcCustom) fcCustom.addEventListener('input', () => { index = 0; flipped = false; render(); });
-  unknownOnly.addEventListener('change', () => { index = 0; flipped = false; render(); });
-  if (dueOnly) dueOnly.addEventListener('change', () => { index = 0; flipped = false; render(); });
+  countSel.addEventListener('change', () => { fcCustom.value = ''; resetDeck(); render(); });
+  fcCustom.addEventListener('input', () => { resetDeck(); render(); });
+  unknownOnly.addEventListener('change', () => { resetDeck(); render(); });
+  dueOnly.addEventListener('change', () => { resetDeck(); render(); });
   qs<HTMLButtonElement>(page, '#fc-shuffle').addEventListener('click', () => {
-    index = 0; flipped = false; render();
+    resetDeck();
+    render();
   });
 
+  resetDeck();
   render();
   frag.appendChild(page);
   return frag;
@@ -1321,11 +1480,11 @@ function settingsPage() {
           <label class="check-row"><input type="checkbox" id="set-hk-enabled" ${s.hotkeys.enabled ? 'checked' : ''} /> Включить</label>
         </div>
         <div class="hk-grid">
-          <label class="check-row">Развернуть/перевернуть (<input type="text" id="hk-flip" class="hk-key" value="${esc(s.hotkeys.flip)}" maxlength="12" data-hotkey="flip" /></label>
-          <label class="check-row">Назад (<input type="text" id="hk-back" class="hk-key" value="${esc(s.hotkeys.back)}" maxlength="12" data-hotkey="back" /></label>
-          <label class="check-row">Далее (<input type="text" id="hk-next" class="hk-key" value="${esc(s.hotkeys.next)}" maxlength="12" data-hotkey="next" /></label>
-          <label class="check-row">Предыдущий (<input type="text" id="hk-prev" class="hk-key" value="${esc(s.hotkeys.prev)}" maxlength="12" data-hotkey="prev" /></label>
-          <label class="check-row">Оценки 1/2/3 (<input type="checkbox" id="hk-rates" ${s.hotkeys.rates ? 'checked' : ''} /></label>
+          <label class="check-row">Развернуть/перевернуть (<input type="text" id="hk-flip" class="hk-key" value="${esc(s.hotkeys.flip)}" maxlength="12" readonly data-hotkey="flip" />)</label>
+          <label class="check-row">Назад (<input type="text" id="hk-back" class="hk-key" value="${esc(s.hotkeys.back)}" maxlength="12" readonly data-hotkey="back" />)</label>
+          <label class="check-row">Далее (<input type="text" id="hk-next" class="hk-key" value="${esc(s.hotkeys.next)}" maxlength="12" readonly data-hotkey="next" />)</label>
+          <label class="check-row">Предыдущий (<input type="text" id="hk-prev" class="hk-key" value="${esc(s.hotkeys.prev)}" maxlength="12" readonly data-hotkey="prev" />)</label>
+          <label class="check-row">Оценки 1/2/3 (<input type="checkbox" id="hk-rates" ${s.hotkeys.rates ? 'checked' : ''} />)</label>
         </div>
         <p class="muted hk-hint">Нажмите на поле и затем клавишу — она сохранится сразу.</p>
         <div class="hk-legend" id="hk-legend"></div>
@@ -1336,27 +1495,8 @@ function settingsPage() {
     </section>
   `);
 
-  const hkEnabled = qs<HTMLInputElement>(page, '#set-hk-enabled')!;
-  hkEnabled.addEventListener('change', () => {
-    store.updateSettings({ hotkeys: { ...store.getSettings().hotkeys, enabled: hkEnabled.checked } });
-    renderView(settingsPage());
-  });
-
-  // Key-capture: press a key while a hotkey field is focused to set it immediately.
-  page.querySelectorAll<HTMLInputElement>('input[data-hotkey]').forEach(el => {
-    el.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') { e.preventDefault(); el.blur(); return; }
-      e.preventDefault();
-      e.stopPropagation();
-      const key = e.key === ' ' ? 'Space' : e.key;
-      const field = el.dataset.hotkey as keyof Hotkeys;
-      store.updateSettings({ hotkeys: { ...store.getSettings().hotkeys, [field]: key } });
-      renderView(settingsPage());
-    });
-    el.addEventListener('blur', () => { if (el.value) el.blur(); });
-  });
-
-  const renderLegend = () => {
+  const hkEnabled = qs<HTMLInputElement>(page, '#set-hk-enabled');
+  function renderLegend() {
     const legend = qs<HTMLDivElement>(page, '#hk-legend');
     if (!legend) return;
     const hk = store.getSettings().hotkeys;
@@ -1368,39 +1508,75 @@ function settingsPage() {
       ['Оценки 1/2/3 (карточки/тест)', hk.rates ? 'вкл' : 'выкл'],
     ];
     legend.innerHTML = rows.map(([label, key]) => `<div class="hk-row"><span>${esc(label)}</span><kbd>${esc(key)}</kbd></div>`).join('');
-  };
+  }
+
+  hkEnabled.addEventListener('change', () => {
+    store.updateSettings({ hotkeys: { ...store.getSettings().hotkeys, enabled: hkEnabled.checked } });
+  });
+
+  // Key-capture: press a key while a hotkey field is focused to set it immediately.
+  page.querySelectorAll<HTMLInputElement>('input[data-hotkey]').forEach(el => {
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Tab') return;
+      if (e.key === 'Escape') { e.preventDefault(); el.blur(); return; }
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.repeat || e.key === 'Control' || e.key === 'Shift' || e.key === 'Alt' || e.key === 'Meta') return;
+      const key = normalizeHotkey(e.key);
+      const field = el.dataset.hotkey as keyof Hotkeys;
+      store.updateSettings({ hotkeys: { ...store.getSettings().hotkeys, [field]: key } });
+      el.value = key;
+      renderLegend();
+    });
+  });
   renderLegend();
 
-  const hkRates = qs<HTMLInputElement>(page, '#hk-rates')!;
+  const hkRates = qs<HTMLInputElement>(page, '#hk-rates');
   hkRates.addEventListener('change', () => {
     store.updateSettings({ hotkeys: { ...store.getSettings().hotkeys, rates: hkRates.checked } });
-    renderView(settingsPage());
+    renderLegend();
   });
   qs<HTMLButtonElement>(page, '#hk-reset').addEventListener('click', () => {
-    store.updateSettings({ hotkeys: DEFAULT_HOTKEYS });
-    renderView(settingsPage());
+    store.updateSettings({ hotkeys: { ...DEFAULT_HOTKEYS } });
+    const hk = store.getSettings().hotkeys;
+    page.querySelectorAll<HTMLInputElement>('input[data-hotkey]').forEach(el => {
+      const field = el.dataset.hotkey as keyof Hotkeys;
+      const value = hk[field];
+      if (typeof value === 'string') el.value = value;
+    });
+    hkEnabled.checked = hk.enabled;
+    hkRates.checked = hk.rates;
+    renderLegend();
   });
 
   const themeSel = qs<HTMLSelectElement>(page, '#set-theme');
   themeSel.addEventListener('change', () => {
     store.updateSettings({ themeMode: themeSel.value as 'system' | 'light' | 'dark' });
-    renderView(settingsPage());
   });
   qs<HTMLInputElement>(page, '#set-compact').addEventListener('change', (e) => {
     store.updateSettings({ compact: (e.target as HTMLInputElement).checked });
-    renderView(settingsPage());
   });
   qs<HTMLInputElement>(page, '#set-automistakes').addEventListener('change', (e) => {
     store.updateSettings({ autoMistakes: (e.target as HTMLInputElement).checked });
-    renderView(settingsPage());
   });
-  const applyScale = (delta: number) => {
-    const scale = Math.min(150, Math.max(80, store.getSettings().scale + delta));
-    store.updateSettings({ scale });
-    renderView(settingsPage());
+
+  const scaleVal = qs<HTMLSpanElement>(page, '#set-scale-val');
+  const scaleDown = qs<HTMLButtonElement>(page, '#set-scale-down');
+  const scaleUp = qs<HTMLButtonElement>(page, '#set-scale-up');
+  const syncScaleControls = () => {
+    const scale = store.getSettings().scale;
+    scaleVal.textContent = `${scale}%`;
+    scaleDown.disabled = scale <= 80;
+    scaleUp.disabled = scale >= 150;
   };
-  qs<HTMLButtonElement>(page, '#set-scale-down').addEventListener('click', () => applyScale(-10));
-  qs<HTMLButtonElement>(page, '#set-scale-up').addEventListener('click', () => applyScale(10));
+  const applyScale = (delta: number) => {
+    const next = Math.min(150, Math.max(80, store.getSettings().scale + delta));
+    if (next !== store.getSettings().scale) store.updateSettings({ scale: next });
+    syncScaleControls();
+  };
+  scaleDown.addEventListener('click', () => applyScale(-10));
+  scaleUp.addEventListener('click', () => applyScale(10));
+  syncScaleControls();
 
   frag.appendChild(page);
   return frag;
@@ -1420,7 +1596,7 @@ function bookmarksPage() {
     </section>
   `);
   const list = qs(page, '#bm-list');
-  const bookmarked = QUESTIONS.filter(q => store.isBookmarked(q.id));
+  const bookmarked = ALL_Q.filter(q => store.isBookmarked(q.id));
 
   if (!bookmarked.length) {
     list.appendChild(html('<div class="empty">Закладок пока нет. Отмечайте вопросы кнопкой «В закладки» на карточке.</div>'));
@@ -1441,6 +1617,10 @@ function bookmarksPage() {
         e.stopPropagation();
         store.setStatus(q.id, status === 'known' ? 'unknown' : 'known');
         renderView(bookmarksPage());
+      });
+      row.addEventListener('click', (e) => {
+        if ((e.target as Element).closest('a, button')) return;
+        navigate(`/question/${q.id}`);
       });
       list.appendChild(row);
     });
@@ -1480,7 +1660,7 @@ function glossaryPage() {
 
   function render() {
     const list = searchGlossary(terms, input.value);
-    if (count) count.textContent = `${list.length} терминов`;
+    if (count) count.textContent = `${list.length} ${pluralRu(list.length, 'термин', 'термина', 'терминов')}`;
     area.innerHTML = '';
     if (!list.length) {
       area.appendChild(html('<div class="empty">Ничего не найдено. Попробуйте другой термин.</div>'));
@@ -1503,6 +1683,7 @@ function glossaryPage() {
       frag.appendChild(item);
     });
     area.appendChild(frag);
+    syncGoHrefs(area);
   }
 
   input.addEventListener('input', render);
@@ -1553,13 +1734,27 @@ const sourcePdfUrl = (id: string) => `${BASE}sources/pdf/${id}.pdf`;
 const sourceWordUrl = (id: string) => `${BASE}sources/word/${id}.docx`;
 
 function fmtSize(bytes: number): string {
-  if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${bytes} B`;
+  if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(1)} МБ`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} КБ`;
+  return `${bytes} Б`;
 }
 
 function kindLabel(kind: string): string {
   return ({ ppt: 'PowerPoint', pptx: 'PowerPoint', docx: 'Word', pdf: 'PDF' } as Record<string, string>)[kind] ?? kind;
+}
+
+let pdfReturnFocus: HTMLElement | null = null;
+
+function closePdfViewer(): void {
+  const modal = appRoot.querySelector<HTMLDivElement>('#pdf-modal');
+  if (!modal || modal.hidden) return;
+  modal.hidden = true;
+  const frame = modal.querySelector<HTMLIFrameElement>('#pdf-frame');
+  if (frame) frame.src = 'about:blank';
+  if (!appRoot.querySelector('#export-modal')) document.body.style.overflow = '';
+  const target = pdfReturnFocus;
+  pdfReturnFocus = null;
+  if (target && target.isConnected) target.focus();
 }
 
 function sourcesPage() {
@@ -1590,7 +1785,7 @@ function sourcesPage() {
         </div>
         <h3 class="source-title" title="${esc(s.title)}">${esc(s.title)}</h3>
         <div class="source-actions">
-          ${s.hasPdf ? `<a class="btn btn-primary btn-sm" data-view-pdf="${s.id}">${icon('book', 15)} Прочитать (PDF)</a>` : ''}
+          ${s.hasPdf ? `<button type="button" class="btn btn-primary btn-sm" data-view-pdf="${s.id}">${icon('book', 15)} Прочитать (PDF)</button>` : ''}
           ${s.hasWord ? `<a class="btn btn-outline btn-sm" href="${sourceWordUrl(s.id)}" download="${esc(s.title.replace(/\.(pptx?|docx)$/, '.docx'))}">${icon('download', 15)} Word (.docx)</a>` : ''}
           ${s.hasPdf ? `<a class="btn btn-ghost btn-sm" href="${sourcePdfUrl(s.id)}" download>${icon('download', 15)} PDF</a>` : ''}
         </div>
@@ -1615,7 +1810,7 @@ function sourcesPage() {
             <span class="pdf-modal-title" id="pdf-modal-title"></span>
             <button type="button" class="icon-btn" id="pdf-modal-close" aria-label="Закрыть">${icon('close', 20)}</button>
           </div>
-          <div class="pdf-modal-body"><iframe id="pdf-frame" title="PDF viewer" allow="fullscreen"></iframe></div>
+          <div class="pdf-modal-body"><iframe id="pdf-frame" title="Просмотр PDF" allow="fullscreen"></iframe></div>
           <div class="pdf-modal-foot">
             <a class="btn btn-primary btn-sm" id="pdf-modal-download" download>${icon('download', 15)} Скачать PDF</a>
           </div>
@@ -1633,30 +1828,261 @@ function sourcesPage() {
   function openPdf(id: string) {
     const s = SOURCES.find(x => x.id === id);
     if (!s || !s.hasPdf) return;
+    pdfReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     titleEl.textContent = s.title;
     frame.src = sourcePdfUrl(id);
     downloadLink.href = sourcePdfUrl(id);
     downloadLink.download = s.title.replace(/\.(pptx?|docx)$/, '.pdf');
     modal.hidden = false;
     document.body.style.overflow = 'hidden';
+    modal.querySelector<HTMLButtonElement>('#pdf-modal-close')?.focus();
   }
-  function closePdf() {
-    modal.hidden = true;
-    frame.src = 'about:blank';
-    document.body.style.overflow = '';
-  }
-
   qsa<HTMLElement>(grid, '[data-view-pdf]').forEach(el => {
     el.addEventListener('click', (e) => { e.preventDefault(); openPdf(el.dataset.viewPdf!); });
   });
-  qs<HTMLButtonElement>(modal, '#pdf-modal-close').addEventListener('click', closePdf);
-  modal.addEventListener('click', (e) => {
-    if ((e.target as Element).closest('[data-close-pdf]') || e.target === modal) closePdf();
-  });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !modal.hidden) closePdf(); });
+  if (modal.dataset.wired !== '1') {
+    modal.dataset.wired = '1';
+    qs<HTMLButtonElement>(modal, '#pdf-modal-close').addEventListener('click', closePdfViewer);
+    modal.addEventListener('click', (e) => {
+      if ((e.target as Element).closest('[data-close-pdf]') || e.target === modal) closePdfViewer();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !modal.hidden) {
+        e.preventDefault();
+        e.stopPropagation();
+        closePdfViewer();
+      }
+    });
+  }
 
   frag.appendChild(page);
   return frag;
+}
+
+// ---------- Export dialog (download all questions & answers) ----------
+
+function pluralRu(n: number, one: string, few: string, many: string): string {
+  const mod10 = n % 10;
+  const mod100 = n % 100;
+  if (mod10 === 1 && mod100 !== 11) return one;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return few;
+  return many;
+}
+
+function downloadBlob(filename: string, blob: Blob) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function openExportDialog(defaultSectionKey = 'all') {
+  appRoot.querySelector('#export-modal')?.remove();
+
+  const initialSection = defaultSectionKey !== 'all' && SECTIONS.some(s => s.key === defaultSectionKey)
+    ? defaultSectionKey
+    : 'all';
+  const returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+  const sectionOpts = [
+    `<option value="all" ${initialSection === 'all' ? 'selected' : ''}>Все разделы (${ALL_Q.length} вопр.)</option>`,
+    ...SECTIONS.map(s => {
+      const count = ALL_Q.filter(q => q.sectionKey === s.key).length;
+      return `<option value="${s.key}" ${initialSection === s.key ? 'selected' : ''}>${esc(s.title)} (${count})</option>`;
+    }),
+  ].join('');
+
+  const modal = html<HTMLDivElement>(`
+    <div class="pdf-modal export-modal" id="export-modal">
+      <div class="pdf-modal-backdrop" data-close-export></div>
+      <div class="pdf-modal-inner export-modal-inner" role="dialog" aria-modal="true" aria-labelledby="export-title">
+        <div class="pdf-modal-head">
+          <span class="pdf-modal-title" id="export-title">Скачать вопросы и ответы</span>
+          <button type="button" class="icon-btn" id="export-close" aria-label="Закрыть">${icon('close', 20)}</button>
+        </div>
+        <div class="export-body">
+          <p class="muted export-lead">Готовый документ со всеми вопросами и ответами: можно читать офлайн, печатать или редактировать.</p>
+          <div class="export-grid">
+            <label class="export-field">
+              <span>Формат файла</span>
+              <select id="export-format">
+                <option value="docx">Word (.docx) — редактировать и печатать</option>
+                <option value="markdown">Markdown (.md) — заметки</option>
+                <option value="html">HTML (.html) — открыть в браузере</option>
+              </select>
+            </label>
+            <label class="export-field">
+              <span>Раздел</span>
+              <select id="export-section">${sectionOpts}</select>
+            </label>
+          </div>
+          <div class="export-field">
+            <span>Что включить</span>
+            <div class="export-checks">
+              <label class="check-row"><input type="checkbox" id="export-extras" checked /> Углублённые вопросы (101–122)</label>
+              <label class="check-row"><input type="checkbox" id="export-short" checked /> Краткие ответы</label>
+              <label class="check-row"><input type="checkbox" id="export-answer" checked /> Развёрнутые ответы</label>
+              <label class="check-row"><input type="checkbox" id="export-detail" checked /> Пояснения по источникам</label>
+              <label class="check-row"><input type="checkbox" id="export-facts" checked /> Ключевые даты и термины</label>
+              <label class="check-row"><input type="checkbox" id="export-sources" checked /> Список источников</label>
+            </div>
+          </div>
+        </div>
+        <div class="pdf-modal-foot export-foot">
+          <span class="muted small export-summary" id="export-summary"></span>
+          <div class="export-foot-actions">
+            <button type="button" class="btn btn-ghost" id="export-print">${icon('printer', 15)} Печать / PDF</button>
+            <button type="button" class="btn btn-outline" id="export-cancel">Отмена</button>
+            <button type="button" class="btn btn-primary" id="export-download">${icon('download', 15)} Скачать</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `);
+
+  const formatSel = qs<HTMLSelectElement>(modal, '#export-format');
+  const sectionSel = qs<HTMLSelectElement>(modal, '#export-section');
+  const extrasChk = qs<HTMLInputElement>(modal, '#export-extras');
+  const summary = qs<HTMLSpanElement>(modal, '#export-summary');
+
+  function collectOptions(): ExportOptions {
+    return {
+      includeShort: qs<HTMLInputElement>(modal, '#export-short').checked,
+      includeAnswer: qs<HTMLInputElement>(modal, '#export-answer').checked,
+      includeDetail: qs<HTMLInputElement>(modal, '#export-detail').checked,
+      includeFacts: qs<HTMLInputElement>(modal, '#export-facts').checked,
+      includeSources: qs<HTMLInputElement>(modal, '#export-sources').checked,
+    };
+  }
+
+  function collectQuestions(): Question[] {
+    const base = extrasChk.checked ? ALL_Q : QUESTIONS;
+    return sectionSel.value === 'all' ? base : base.filter(q => q.sectionKey === sectionSel.value);
+  }
+
+  function exportInput() {
+    return { questions: collectQuestions(), sections: SECTIONS, detail: DETAIL, options: collectOptions() };
+  }
+
+  const FORMAT_LABEL: Record<ExportFormat, string> = {
+    docx: 'Word (.docx)',
+    markdown: 'Markdown (.md)',
+    html: 'HTML (.html)',
+  };
+
+  function refreshSectionOptions() {
+    const source = extrasChk.checked ? ALL_Q : QUESTIONS;
+    const current = sectionSel.value;
+    for (const opt of Array.from(sectionSel.options)) {
+      if (opt.value === 'all') {
+        opt.textContent = `Все разделы (${source.length} вопр.)`;
+        continue;
+      }
+      const sec = SECTIONS.find(s => s.key === opt.value);
+      if (!sec) continue;
+      opt.textContent = `${sec.title} (${source.filter(q => q.sectionKey === sec.key).length})`;
+    }
+    sectionSel.value = current;
+  }
+
+  function updateSummary() {
+    refreshSectionOptions();
+    const count = collectQuestions().length;
+    summary.textContent = `${count} ${pluralRu(count, 'вопрос', 'вопроса', 'вопросов')} · ${FORMAT_LABEL[formatSel.value as ExportFormat]}`;
+  }
+
+  function close() {
+    modal.remove();
+    document.body.style.overflow = '';
+    document.removeEventListener('keydown', onKey, true);
+    window.removeEventListener('hashchange', close);
+    if (returnFocus && returnFocus.isConnected) returnFocus.focus();
+  }
+
+  function onKey(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+      return;
+    }
+    if (e.key === 'Tab') {
+      const focusables = Array.from(
+        modal.querySelectorAll<HTMLElement>('button:not([disabled]), select:not([disabled]), input:not([disabled]), a[href]'),
+      ).filter(el => el.offsetParent !== null);
+      if (!focusables.length) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      if (e.shiftKey && (active === first || !modal.contains(active))) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && (active === last || !modal.contains(active))) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+  }
+
+  qs<HTMLButtonElement>(modal, '#export-download').addEventListener('click', () => {
+    const input = exportInput();
+    const count = input.questions.length;
+    const baseName = sectionSel.value === 'all' ? 'OMA-voprosy-i-otvety' : `OMA-voprosy-${sectionSel.value}`;
+    const format = formatSel.value as ExportFormat;
+    let filename: string;
+    if (format === 'docx') {
+      filename = `${baseName}.docx`;
+      const bytes = buildQuestionsDocx(input);
+      downloadBlob(filename, new Blob([bytes as unknown as BlobPart], {
+        type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      }));
+    } else if (format === 'markdown') {
+      filename = `${baseName}.md`;
+      downloadBlob(filename, new Blob([buildQuestionsMarkdown(input)], { type: 'text/markdown;charset=utf-8' }));
+    } else {
+      filename = `${baseName}.html`;
+      downloadBlob(filename, new Blob([buildQuestionsHtml(input)], { type: 'text/html;charset=utf-8' }));
+    }
+    showToast({
+      kind: 'success',
+      message: `Скачано: ${filename} (${count} ${pluralRu(count, 'вопрос', 'вопроса', 'вопросов')})`,
+    });
+    close();
+  });
+
+  qs<HTMLButtonElement>(modal, '#export-print').addEventListener('click', () => {
+    const htmlDoc = buildQuestionsHtml(exportInput());
+    const win = window.open('', '_blank');
+    if (!win) {
+      showToast({ kind: 'error', message: 'Браузер заблокировал новое окно — разрешите всплывающие окна' });
+      return;
+    }
+    win.document.open();
+    win.document.write(htmlDoc);
+    win.document.close();
+    win.focus();
+    window.setTimeout(() => { try { win.print(); } catch { /* окно могло закрыться */ } }, 300);
+    close();
+  });
+
+  qs<HTMLButtonElement>(modal, '#export-close').addEventListener('click', close);
+  qs<HTMLButtonElement>(modal, '#export-cancel').addEventListener('click', close);
+  modal.addEventListener('click', (e) => {
+    if (e.target === modal || (e.target as Element).closest('[data-close-export]')) close();
+  });
+  modal.querySelectorAll('select, input[type="checkbox"]').forEach(el => el.addEventListener('change', updateSummary));
+
+  document.body.style.overflow = 'hidden';
+  document.addEventListener('keydown', onKey, true);
+  window.addEventListener('hashchange', close);
+  appRoot.appendChild(modal);
+  updateSummary();
+  formatSel.focus();
 }
 
 // ---------- Review (weak areas / spaced repetition) ----------
@@ -1679,14 +2105,20 @@ function reviewPage() {
           <h3 class="review-h">К повторению по расписанию</h3>
           <p class="muted">Вопросы, которые по интервалам подлежат повторению (включая ещё не повторявшиеся).</p>
           <p class="review-count">${dueIds.length} из ${QUESTIONS.length}</p>
-          <button type="button" class="btn btn-primary" id="review-due" ${dueIds.length ? '' : 'disabled'}>${icon('flip', 16)} Тренировать (${dueIds.length})</button>
+          <div class="review-actions">
+            <button type="button" class="btn btn-primary" id="review-due" ${dueIds.length ? '' : 'disabled'}>${icon('flip', 16)} Тренировать (${dueIds.length})</button>
+            <button type="button" class="btn btn-outline" id="review-due-list" ${dueIds.length ? '' : 'disabled'}>Списком</button>
+          </div>
         </section>
 
         <section class="card-panel review-panel">
           <h3 class="review-h">Не выучено</h3>
           <p class="muted">Вопросы со статусом «Не изучено» или «В процессе».</p>
           <p class="review-count">${weak.length} из ${QUESTIONS.length}</p>
-          <button type="button" class="btn btn-primary" id="review-weak" ${weak.length ? '' : 'disabled'}>${icon('flip', 16)} Тренировать (${weak.length})</button>
+          <div class="review-actions">
+            <button type="button" class="btn btn-primary" id="review-weak" ${weak.length ? '' : 'disabled'}>${icon('flip', 16)} Тренировать (${weak.length})</button>
+            <button type="button" class="btn btn-outline" id="review-weak-list" ${weak.length ? '' : 'disabled'}>Списком</button>
+          </div>
         </section>
       </div>
 
@@ -1708,14 +2140,23 @@ function reviewPage() {
       return `<a class="wrong-item" data-go="/question/${id}"><span class="wrong-num">${q.id}</span><span>${esc(q.question)}</span></a>`;
     }).join('');
     detail.innerHTML = `<h3 class="review-h">${esc(title)} (${ids.length})</h3><div class="wrong-list">${rows}</div>`;
+    syncGoHrefs(detail);
   }
 
   qs<HTMLButtonElement>(page, '#review-due').addEventListener('click', () => {
+    if (!dueIds.length) return;
+    startTest(0, false, dueIds);
+  });
+  qs<HTMLButtonElement>(page, '#review-due-list').addEventListener('click', () => {
     if (!dueIds.length) return;
     renderList('К повторению', dueIds);
     showToast({ kind: 'info', message: `Показаны ${dueIds.length} из ${dueIds.length}` });
   });
   qs<HTMLButtonElement>(page, '#review-weak').addEventListener('click', () => {
+    if (!weak.length) return;
+    startTest(0, false, weak.map(q => q.id));
+  });
+  qs<HTMLButtonElement>(page, '#review-weak-list').addEventListener('click', () => {
     if (!weak.length) return;
     renderList('Не выученные', weak.map(q => q.id));
     showToast({ kind: 'info', message: `Показано ${weak.length} из ${weak.length}` });
@@ -1740,10 +2181,10 @@ function testStartPage() {
         <a class="btn btn-outline" data-go="/">${icon('left', 16)} На главную</a>
       </div>
       <div class="card-panel test-start">
-        <p>Выберите количество вопросов. В конце покажется балл и список ошибок, которые можно повторить отдельно. Ответы «Знаю» отмечаются как выученные, «Не знаю» — как «В процессе».</p>
+        <p>Выберите количество вопросов. В конце покажется балл и список ошибок, которые можно повторить отдельно. Ответы «Знаю» отмечаются как выученные, «Не знаю» — как «Не изучено».</p>
         <div class="test-start-progress">Текущий прогресс: <strong>${known} из ${total} (${pct}%)</strong></div>
         <label class="check-label"><input type="checkbox" id="test-unknown" /> Только невыученные / ошибки (не знаю или в процессе)</label>
-        <label class="check-label"><input type="checkbox" id="test-due" /> Только к повторению (из-за себя)</label>
+        <label class="check-label"><input type="checkbox" id="test-due" /> Только к повторению (по интервалам)</label>
         <div class="test-row">
           <label class="check-label">Таймер на вопрос:
             <select id="test-timer">
@@ -1798,25 +2239,27 @@ function testStartPage() {
 function startTest(count: number, unknownOnly = false, ids?: number[], timerSec = 0, dueOnly = false) {
   let pool = ids
     ? ids.map(id => QUESTIONS.find(q => q.id === id)!).filter(Boolean)
-    : dueOnly
-      ? QUESTIONS.filter(q => store.isReviewDue(q.id))
-      : unknownOnly ? QUESTIONS.filter(q => store.getStatus(q.id) !== 'known') : QUESTIONS;
+    : QUESTIONS.slice();
+  if (!ids) {
+    if (dueOnly) pool = pool.filter(q => store.isReviewDue(q.id));
+    if (unknownOnly) pool = pool.filter(q => store.getStatus(q.id) !== 'known');
+  }
   // Дубликаты и недавние повторы исключаем, если есть альтернативы.
   const seen = new Set<number>();
   pool = pool.filter(q => { if (seen.has(q.id)) return false; seen.add(q.id); return true; });
   if (!ids) {
     const recent = new Set(lastTestIds);
+    const limit = count === 0 ? pool.length : Math.min(count, pool.length);
     const rest = pool.filter(q => !recent.has(q.id));
-    if (rest.length >= Math.min(count || pool.length, pool.length)) pool = rest;
+    if (rest.length >= limit) pool = rest;
   }
   pool = shuffle(pool);
-  lastTestIds = pool.map(q => q.id);
   if (!pool.length) {
     renderView(html(`
       <section class="page test-page">
         <div class="card-panel empty-card">
           <h3>Нет вопросов для теста</h3>
-          <p class="muted">Снимите фильтр «Только невыученные» или сбросьте прогресс.</p>
+          <p class="muted">Снимите выбранные фильтры или сбросьте прогресс.</p>
           <a class="btn btn-primary" data-go="/test">Назад к настройкам</a>
         </div>
       </section>
@@ -1824,40 +2267,65 @@ function startTest(count: number, unknownOnly = false, ids?: number[], timerSec 
     return;
   }
   const selected = count === 0 ? pool : pool.slice(0, count);
+  lastTestIds = selected.map(q => q.id);
+
+  // При включённом «Автоповторе ошибок» сессия может расти: вопрос вернётся в конец.
+  const session = selected.slice();
+  const repeated = new Set<number>();
   const answers: Record<number, 'yes' | 'no'> = {};
   let index = 0;
   let timeLeft = timerSec;
   let timerId: number | null = null;
 
-  function clearTimer() { if (timerId !== null) window.clearInterval(timerId); timerId = null; }
+  function clearTimer() {
+    stopInterval(timerId);
+    timerId = null;
+  }
+
+  function finish() {
+    clearTimer();
+    const unique = [...new Map(session.map(q => [q.id, q])).values()];
+    showResult(unique, answers);
+  }
+
+  function answerCurrent(value: 'yes' | 'no') {
+    clearTimer();
+    const q = session[index];
+    if (!q) return;
+    answers[q.id] = value;
+    if (value === 'no' && store.getSettings().autoMistakes && !repeated.has(q.id)) {
+      repeated.add(q.id);
+      session.push(q);
+    }
+    index++;
+    if (index >= session.length) finish();
+    else renderView(renderQuestion());
+  }
 
   function tick() {
     timeLeft--;
     const el = document.getElementById('test-timer-display');
     if (el) el.textContent = String(Math.max(0, timeLeft));
-    if (timeLeft <= 0) {
-      clearTimer();
-      // Time out -> count as unanswered, advance
-      answers[selected[index].id] = 'no';
-      index++;
-      if (index >= selected.length) showResult(selected, answers);
-      else renderView(renderQuestion());
-    }
+    if (timeLeft <= 0) answerCurrent('no');
   }
 
   function renderQuestion() {
-    if (timerSec > 0) { timeLeft = timerSec; if (timerId !== null) window.clearInterval(timerId); timerId = window.setInterval(tick, 1000); }
-    const q = selected[index];
-    const pct = Math.round((index / selected.length) * 100);
+    clearTimer();
+    if (timerSec > 0) {
+      timeLeft = timerSec;
+      timerId = startInterval(tick, 1000);
+    }
+    const q = session[index];
+    const pct = Math.round((index / session.length) * 100);
     const page = html(`
       <section class="page test-page">
         <div class="sticky-qnav">
           <button type="button" class="btn btn-outline" id="test-prev-sticky" ${index === 0 ? 'disabled' : ''}>${icon('left', 16)} Предыдущий</button>
-          <span class="page-meta">Вопрос ${index + 1} / ${selected.length}</span>
-          <button type="button" class="btn btn-outline" id="test-next-sticky">Следующий ${icon('right', 16)}</button>
+          <span class="page-meta">Вопрос ${index + 1} / ${session.length}</span>
+          <button type="button" class="btn btn-outline" id="test-next-sticky" ${index >= session.length - 1 ? 'disabled' : ''}>Следующий ${icon('right', 16)}</button>
         </div>
         <div class="page-head">
-          <span class="page-meta">Вопрос ${index + 1} из ${selected.length} · ${esc(q.section)}</span>
+          <span class="page-meta">Вопрос ${index + 1} из ${session.length} · ${esc(q.section)}</span>
           ${timerSec > 0 ? `<span class="page-meta" id="test-timer-display">${timeLeft} с</span>` : ''}
           <button type="button" class="btn btn-ghost" id="test-abort">Завершить</button>
         </div>
@@ -1879,22 +2347,16 @@ function startTest(count: number, unknownOnly = false, ids?: number[], timerSec 
     `);
 
     qsa<HTMLButtonElement>(page, '[data-answer]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        clearTimer();
-        answers[q.id] = btn.dataset.answer as 'yes' | 'no';
-        index++;
-        if (index >= selected.length) showResult(selected, answers);
-        else renderView(renderQuestion());
-      });
+      btn.addEventListener('click', () => answerCurrent(btn.dataset.answer as 'yes' | 'no'));
     });
     qs<HTMLButtonElement>(page, '#test-prev').addEventListener('click', () => {
       if (index > 0) { clearTimer(); index--; renderView(renderQuestion()); }
     });
     const tprev = qs<HTMLButtonElement>(page, '#test-prev-sticky');
-    if (tprev) tprev.addEventListener('click', () => { if (index > 0) { clearTimer(); index--; renderView(renderQuestion()); } });
+    tprev.addEventListener('click', () => { if (index > 0) { clearTimer(); index--; renderView(renderQuestion()); } });
     const tnext = qs<HTMLButtonElement>(page, '#test-next-sticky');
-    if (tnext) tnext.addEventListener('click', () => {
-      if (index < selected.length - 1) { clearTimer(); index++; renderView(renderQuestion()); }
+    tnext.addEventListener('click', () => {
+      if (index < session.length - 1) { clearTimer(); index++; renderView(renderQuestion()); }
     });
     qs<HTMLButtonElement>(page, '#test-flip').addEventListener('click', () => {
       clearTimer();
@@ -1903,7 +2365,7 @@ function startTest(count: number, unknownOnly = false, ids?: number[], timerSec 
       const flipPage = html(`
         <section class="page test-page">
           <div class="page-head">
-            <span class="page-meta">Ответ · вопрос ${index + 1} из ${selected.length}</span>
+            <span class="page-meta">Ответ · вопрос ${index + 1} из ${session.length}</span>
             <span class="page-meta" id="flip-time">${remain} с</span>
           </div>
           <article class="card-panel test-question">
@@ -1913,28 +2375,26 @@ function startTest(count: number, unknownOnly = false, ids?: number[], timerSec 
               <p class="answer-short">${esc(q.short)}</p>
             </div>
             <div class="test-bottom">
-              <span class="muted">Следующий вопрос через 15 секунд…</span>
+              <span class="muted">Автопереход через 15 секунд…</span>
+              <button type="button" class="btn btn-outline" id="flip-next">К следующему ${icon('right', 16)}</button>
             </div>
           </article>
         </section>
       `);
       renderView(flipPage);
-      const timer = window.setInterval(() => {
+      timerId = startInterval(() => {
         remain--;
         const t = document.getElementById('flip-time');
         if (t) t.textContent = String(Math.max(0, remain));
-        if (remain <= 0) {
-          window.clearInterval(timer);
-          answers[q.id] = 'no'; // unanswered
-          index++;
-          if (index >= selected.length) showResult(selected, answers);
-          else renderView(renderQuestion());
-        }
+        if (remain <= 0) answerCurrent('no');
       }, 1000);
+      qs<HTMLButtonElement>(flipPage, '#flip-next').addEventListener('click', () => answerCurrent('no'));
     });
     qs<HTMLButtonElement>(page, '#test-abort').addEventListener('click', () => {
+      const answered = [...new Map(session.filter(item => answers[item.id] !== undefined).map(item => [item.id, item])).values()];
+      if (answered.length && !confirm('Завершить тест досрочно и показать результат?')) return;
       clearTimer();
-      if (index > 0 && confirm('Завершить тест досрочно и показать результат?')) showResult(selected.slice(0, index + 1), answers);
+      if (answered.length) showResult(answered, answers);
       else renderView(testStartPage());
     });
     return page;
@@ -1944,7 +2404,11 @@ function startTest(count: number, unknownOnly = false, ids?: number[], timerSec 
 }
 
 function showResult(selected: Question[], answers: Record<number, 'yes' | 'no'>, note?: string) {
-  const wrong = selected.filter(q => answers[q.id] === 'no');
+  if (!selected.length) {
+    renderView(testStartPage());
+    return;
+  }
+  const wrong = selected.filter(q => answers[q.id] !== 'yes');
   const correct = selected.length - wrong.length;
   const pct = Math.round((correct / selected.length) * 100);
 
@@ -1999,12 +2463,17 @@ function startBlitz() {
   let timeLeft = 60;
   let timerId: number | null = null;
 
+  function clearTimer() {
+    stopInterval(timerId);
+    timerId = null;
+  }
+
   function tick() {
     timeLeft--;
     const el = document.getElementById('blitz-time');
     if (el) el.textContent = String(Math.max(0, timeLeft));
     if (timeLeft <= 0) {
-      if (timerId !== null) window.clearInterval(timerId);
+      clearTimer();
       showResult(pool, answers, 'Время вышло!');
     }
   }
@@ -2028,19 +2497,18 @@ function startBlitz() {
     `);
     qsa<HTMLButtonElement>(page, '[data-answer]').forEach(btn => {
       btn.addEventListener('click', () => {
+        clearTimer();
         answers[q.id] = btn.dataset.answer as 'yes' | 'no';
         index++;
-        if (index >= pool.length) {
-          if (timerId !== null) window.clearInterval(timerId);
-          showResult(pool, answers);
-        } else renderQuestion();
+        if (index >= pool.length) showResult(pool, answers);
+        else renderQuestion();
       });
     });
     renderView(page);
   }
 
   if (!pool.length) { renderView(testStartPage()); return; }
-  timerId = window.setInterval(tick, 1000);
+  timerId = startInterval(tick, 1000);
   renderQuestion();
 }
 
@@ -2048,56 +2516,86 @@ function startBlitz() {
 
 export function initApp() {
   buildShell();
+  // Apply saved theme/scale once #view exists (constructor ran before the shell).
+  store.applySettings();
+  const themeQuery = window.matchMedia('(prefers-color-scheme: light)');
+  const onSystemThemeChange = () => {
+    if (store.getSettings().themeMode === 'system') store.updateSettings({});
+  };
+  themeQuery.addEventListener('change', onSystemThemeChange);
+
   window.addEventListener('hashchange', router);
   window.addEventListener('keydown', (e) => {
-    const t = (e.target as HTMLElement | null);
-    if (t && (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA')) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const t = e.target as HTMLElement | null;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+    if (document.querySelector('#export-modal')) return;
+    const pdfModal = document.querySelector<HTMLDivElement>('#pdf-modal');
+    if (pdfModal && !pdfModal.hidden) return;
     const hk = store.getSettings().hotkeys;
     if (!hk.enabled) return;
-    const path = location.hash.slice(1) || '/';
+    const key = normalizeHotkey(e.key);
+    const path = location.hash.slice(1).split('?')[0] || '/';
     const isFlash = path === '/flashcards' || path.startsWith('/flashcards/');
     const isQuestion = path.startsWith('/question/');
-    const isTest = path === '/test' || path.startsWith('/test/');
+    const isTest = path === '/test';
 
     // Back
-    if (e.key === hk.back) {
+    if (key === normalizeHotkey(hk.back)) {
       e.preventDefault();
       if (isQuestion) navigate('/questions');
       else if (isTest) navigate('/test');
       else if (isFlash) navigate('/flashcards');
-      else if (path === '/glossary' || path === '/timeline' || path === '/review') navigate('/');
+      else if (path.startsWith('/questions/')) navigate('/questions');
+      else if (path.startsWith('/conspect/')) navigate('/conspect');
+      else if (path.startsWith('/shpargalka/')) navigate('/shpargalka');
       else if (path !== '/' && path !== '/sections') navigate('/');
       return;
     }
     // Flip / reveal
-    if (e.key === hk.flip) {
-      if (isFlash) { const c = document.querySelector<HTMLElement>('#fc-card'); if (c) { e.preventDefault(); c.click(); } }
-      else if (isQuestion) qs<HTMLButtonElement>(document, '#btn-toggle-answer')?.click();
-      else if (isTest) qs<HTMLButtonElement>(document, '#test-flip')?.click();
+    if (key === normalizeHotkey(hk.flip)) {
+      if (isFlash) {
+        const c = document.querySelector<HTMLElement>('#fc-card');
+        if (c) { e.preventDefault(); c.click(); }
+      } else if (isQuestion) {
+        const btn = document.querySelector<HTMLButtonElement>('#btn-toggle-answer');
+        if (btn) { e.preventDefault(); btn.click(); }
+      } else if (isTest) {
+        const btn = document.querySelector<HTMLButtonElement>('#test-flip');
+        if (btn) { e.preventDefault(); btn.click(); }
+      }
       return;
     }
     // Next / Prev
-    if (e.key === hk.next) {
-      if (isFlash) { qs<HTMLButtonElement>(document, '#fc-next')?.click(); return; }
-      else if (isQuestion) { qs<HTMLButtonElement>(document, '#qnav-next')?.click(); return; }
-      else if (isTest) { qs<HTMLButtonElement>(document, '#test-next-sticky')?.click(); return; }
+    if (key === normalizeHotkey(hk.next)) {
+      let btn: HTMLButtonElement | null = null;
+      if (isFlash) btn = document.querySelector('#fc-next');
+      else if (isQuestion) btn = document.querySelector('#qnav-next');
+      else if (isTest) btn = document.querySelector('#test-next-sticky');
+      if (btn && !btn.disabled) { e.preventDefault(); btn.click(); }
       return;
     }
-    if (e.key === hk.prev) {
-      if (isFlash) { qs<HTMLButtonElement>(document, '#fc-prev')?.click(); return; }
-      else if (isQuestion) { qs<HTMLButtonElement>(document, '#qnav-prev')?.click(); return; }
-      else if (isTest) { qs<HTMLButtonElement>(document, '#test-prev-sticky')?.click(); return; }
+    if (key === normalizeHotkey(hk.prev)) {
+      let btn: HTMLButtonElement | null = null;
+      if (isFlash) btn = document.querySelector('#fc-prev');
+      else if (isQuestion) btn = document.querySelector('#qnav-prev');
+      else if (isTest) btn = document.querySelector('#test-prev-sticky');
+      if (btn && !btn.disabled) { e.preventDefault(); btn.click(); }
       return;
     }
     // Rates 1/2/3
     if (hk.rates) {
       if (isFlash) {
-        if (e.key === '1') qs<HTMLButtonElement>(document, '[data-rate="unknown"]')?.click();
-        else if (e.key === '2') qs<HTMLButtonElement>(document, '[data-rate="learning"]')?.click();
-        else if (e.key === '3') qs<HTMLButtonElement>(document, '[data-rate="known"]')?.click();
+        const rate = key === '1' ? 'unknown' : key === '2' ? 'learning' : key === '3' ? 'known' : null;
+        if (rate) {
+          const btn = document.querySelector<HTMLButtonElement>(`[data-rate="${rate}"]`);
+          if (btn) { e.preventDefault(); btn.click(); }
+        }
       } else if (isTest) {
-        if (e.key === '1') qs<HTMLButtonElement>(document, '[data-answer="yes"]')?.click();
-        else if (e.key === '2') qs<HTMLButtonElement>(document, '[data-answer="no"]')?.click();
+        if (key === '1' || key === '2') {
+          const btn = document.querySelector<HTMLButtonElement>(`[data-answer="${key === '1' ? 'yes' : 'no'}"]`);
+          if (btn) { e.preventDefault(); btn.click(); }
+        }
       }
     }
   });
