@@ -205,9 +205,9 @@ export function buildQuestionsHtml(input: QuestionsExportInput): string {
   .toc a { color: #3b5bdb; text-decoration: none; }
   .toc a:hover { text-decoration: underline; }
   .toc .count { color: #8b90a8; }
-  .sec { margin: 36px 0 16px; padding-bottom: 8px; border-bottom: 2px solid #e3e6f2; font-size: 1.35rem; color: #1f3864; break-after: avoid; }
-  .q { margin: 0 0 22px; padding: 16px 18px; border: 1px solid #dfe2ef; border-radius: 10px; break-inside: avoid; }
-  .q h3 { margin: 0 0 10px; font-size: 1.05rem; line-height: 1.45; }
+  .sec { margin: 36px 0 16px; padding-bottom: 8px; border-bottom: 2px solid #e3e6f2; font-size: 1.35rem; color: #1f3864; break-after: avoid; page-break-after: avoid; }
+  .q { margin: 0 0 22px; padding: 16px 18px; border: 1px solid #dfe2ef; border-radius: 10px; break-inside: avoid; page-break-inside: avoid; }
+  .q h3 { margin: 0 0 10px; font-size: 1.05rem; line-height: 1.45; break-after: avoid; page-break-after: avoid; }
   .label { font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.08em; color: #5b6078; font-weight: 700; margin: 12px 0 4px; }
   .q p { margin: 0; }
   .short { font-weight: 600; }
@@ -216,11 +216,16 @@ export function buildQuestionsHtml(input: QuestionsExportInput): string {
   .src { color: #5b6078; font-size: 0.9rem; }
   .empty { color: #5b6078; }
   @media print {
+    @page { margin: 14mm 12mm; }
     body { background: #fff; }
     .doc { max-width: none; padding: 0; }
-    .toc { break-inside: avoid; }
+    .toc { break-inside: avoid; page-break-inside: avoid; }
     a { color: inherit; text-decoration: none; }
-    .q { border-color: #bbb; break-inside: avoid; }
+    /* Each section starts on a new page; each following question starts on its own page. */
+    section { break-before: page; page-break-before: always; }
+    .q { border-color: #bbb; break-inside: avoid; page-break-inside: avoid; }
+    .q + .q { break-before: page; page-break-before: always; }
+    .q p, .q li { orphans: 3; widows: 3; }
   }
 </style>
 </head>
@@ -372,9 +377,26 @@ function wPara(content: string, style?: string, extraPPr = ''): string {
   return `<w:p>${pPr ? `<w:pPr>${pPr}</w:pPr>` : ''}${content}</w:p>`;
 }
 
-function renderQuestionDocx(q: Question, opts: ExportOptions, detail?: string): string {
+/** Add keep-with-next/keep-lines to a paragraph so Word does not orphan parts of a question. */
+function keepParagraph(paragraph: string): string {
+  const open = paragraph.match(/^<w:p><w:pPr>((?:<w:pStyle [^>]*\/>)?)/);
+  if (open) {
+    const insertAt = `<w:p><w:pPr>${open[1]}`;
+    return paragraph.replace(insertAt, `${insertAt}<w:keepNext/><w:keepLines/>`);
+  }
+  if (paragraph.startsWith('<w:p><w:r')) {
+    return paragraph.replace('<w:p>', '<w:p><w:pPr><w:keepNext/><w:keepLines/></w:pPr>');
+  }
+  return paragraph;
+}
+
+function renderQuestionDocx(q: Question, opts: ExportOptions, detail?: string, pageBreakBefore = false): string {
   const parts: string[] = [];
-  parts.push(wPara(wRun(`${q.id}. ${q.question}`), 'Heading2'));
+  parts.push(wPara(
+    wRun(`${q.id}. ${q.question}`),
+    'Heading2',
+    pageBreakBefore ? '<w:pageBreakBefore/>' : '',
+  ));
   if (opts.includeShort && q.short) {
     parts.push(wPara(`${wRun('Краткий ответ: ', { bold: true })}${wRun(q.short)}`));
   }
@@ -401,7 +423,8 @@ function renderQuestionDocx(q: Question, opts: ExportOptions, detail?: string): 
       parts.push(wPara(wRun(`• ${s.title}`), undefined, '<w:ind w:left="360" w:hanging="180"/>'));
     }
   }
-  return parts.join('');
+  // Keep the whole question together on one page (unless it is longer than a page).
+  return parts.map((p, i) => (i < parts.length - 1 ? keepParagraph(p) : p)).join('');
 }
 
 const STYLES_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -449,11 +472,14 @@ export function buildQuestionsDocx(input: QuestionsExportInput): Uint8Array {
     body.push(wPara(wRun('Вопросов не найдено.')));
   } else {
     for (const g of groups) {
-      body.push(wPara(wRun(g.title), 'Heading1'));
-      for (const q of g.questions) {
+      // Every section starts on a new page; the first question follows its heading.
+      body.push(wPara(wRun(g.title), 'Heading1', '<w:pageBreakBefore/>'));
+      g.questions.forEach((q, i) => {
         const detail = opts.includeDetail ? input.detail?.[q.id] : undefined;
-        body.push(renderQuestionDocx(q, opts, detail));
-      }
+        // Every subsequent question starts on a new page, so a heading can never
+        // share a page with the previous question.
+        body.push(renderQuestionDocx(q, opts, detail, i > 0));
+      });
     }
   }
 

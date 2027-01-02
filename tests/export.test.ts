@@ -86,6 +86,9 @@ test('html export escapes user text and contains print-friendly document', () =>
   assert.ok(!html.includes('<script>alert(1)</script>'));
   assert.ok(html.includes('@media print'));
   assert.ok(html.includes('id="q-999"'));
+  // Print CSS guarantees one question per page (no next heading on the previous page).
+  assert.ok(html.includes('section { break-before: page; page-break-before: always; }'));
+  assert.ok(html.includes('.q + .q { break-before: page; page-break-before: always; }'));
 });
 
 test('docx export is a valid ZIP package with document.xml contents', () => {
@@ -104,4 +107,7 @@ test('docx export is a valid ZIP package with document.xml contents', () => {
   assert.ok(decoded.includes(q.question.slice(0, 30)));
   assert.ok(decoded.includes('Heading1'));
   assert.ok(decoded.includes(q.answer.slice(0, 30)));
+  // One page break per question (section break + each question except the first in a section).
+  const pageBreaks = decoded.match(/<w:pageBreakBefore\/>/g) ?? [];
+  assert.equal(pageBreaks.length, ALL.length);
 });
